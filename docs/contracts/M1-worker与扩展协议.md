@@ -184,14 +184,14 @@ HostAttemptRecord 至少保存隔离键、冻结 requestFingerprint、publicatio
 | 合法 partial，allowPartial=true，所有传输/结构校验通过，存在明确语义缺口 | 封存 sealed_partial，标注未知/截断/未覆盖，仅用于明确部分视图与诊断，不替换原完整快照 |
 | 传输/结构有效，但 allowPartial=false 且运行后出现语义缺口 | 保留 protocolIntegrity=valid、semanticCompleteness=incomplete，宿主 sealed_failed、reasonClass=semantic_incomplete；结构有效局部材料可独立隔离诊断，不作为受许可 partial 或完整结果 |
 | 请求被拒绝、协议失败、取消、超时、崩溃/EOF 无有效终结 | 提供拒绝/失败诊断与有效局部隔离材料，保留上一个已发布完整快照；旧输入已变化时标 stale |
-| open/validating 期间必要输入或配置变化 | 封存 sealed_failed 并记录输入变化原因，重新冻结后使用新 attempt；不得发布混合版本，不只更换标签 |
-| sealed_completed 后、发布前输入变化或持久化/原子切换失败 | 执行裁决保持 sealed_completed，publicationState=isolated 并撤销 eligibility，记录输入变化/发布失败；保留旧已发布快照并重试，不逆转唯一终态或声称本次已发布 |
+| open/validating 期间必要输入或配置变化 | 封存 sealed_failed 并记录输入变化原因；重新冻结时必须登记新 requestId、snapshotId 和 requestGeneration，再建立新 attempt；不得沿原请求换输入，不得发布混合版本 |
+| sealed_completed 后、发布前输入变化或持久化/原子切换失败 | 执行裁决保持 sealed_completed，publicationState=isolated 并撤销 eligibility，记录原因并保留旧快照。输入/配置变化须登记新请求、快照与世代；仅存储暂时失败且原冻结输入仍有效时，可重新核验同一已封存结果的持久化/发布资格，最终事务仍比较最新世代，不重新开启已完成 attempt |
 | 同一 publicationSlot 有较新的已登记请求，即使新请求后来失败/取消 | 执行裁决保留，旧请求合法结果改 historical/superseded_request；不得替换 current，最新世代不回退；历史结果及其精确证据仍可查 |
 | 重启 worker / 重试任务 | 新会话或新 attempt 明确分配；旧消息不复用，新尝试重新发送完整冻结请求。缓存只按相同输入/身份登记/配置/组合/模式/预算及来源视图验证后复用 |
 
 单 worker 的 completed 只覆盖它声明的输出范围；跨语言/跨工程快照还须核验所有必需 worker 和组合阶段及引用闭合，不能让先完成者发布整个工作区。部分模式、缺工具或零输出不算各语言深度准入。主视图、步骤绑定、矩阵、反查和诊断仍按相同快照原子发布，不根据消息分别更新互相矛盾的投影。
 
-跨请求发布遵循[资源/快照契约 §6.2](M1-资源快照与规则组合契约.md#62-最后发起请求的发布资格r12)：同 workspace/发布 scope/来源视图共享槽位，不因规则组合或 profile 不同拆槽；宿主先持久登记最新发起世代，最终事务原子比较世代并切换指针。最新请求取消/拒绝/失败不授权旧请求补位。恢复必须保存最新发起世代和终态，不能只恢复最大已完成世代。自动重试保持原发布请求世代、新用户请求另增世代；每个 task 的旧 attempt 仍被隔离，不能借同一世代重新发布。
+跨请求发布遵循[资源/快照契约 §6.2](M1-资源快照与规则组合契约.md#62-最后发起请求的发布资格r12)：同 workspace/发布 scope/来源视图共享槽位，不因规则组合或 profile 不同拆槽；宿主先持久登记最新发起世代，最终事务原子比较世代并切换指针。最新请求取消/拒绝/失败不授权旧请求补位。恢复必须保存最新发起世代和终态，不能只恢复最大已完成世代。只有同一冻结输入/配置的失败尝试内部重试保持原请求世代并分配新 attempt；输入/配置变化或新用户请求必须登记新 requestId、snapshotId 与世代。旧 attempt 不复用或重新开启，内部重试也不能越过后来登记的请求。
 
 ## 7. 读取、来源与扩展约束
 

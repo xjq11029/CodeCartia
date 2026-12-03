@@ -2,6 +2,8 @@
 
 当前文档包含设计方案 v0.6、推进方案 v0.4（均于 2026-11-12 同步初版语言范围）、验收样例 v0.3 及历史复核。[D13](decisions/D13-初版语言验证范围.md) 已由用户确认初版只验证 JS/TS 与 Python，Java、C#、C、C++ 整体延后。M1-01 文档已交付；M1-02/03 当前使用独立的事实 schema 与 worker protocol `0.2-draft`，修复 R11 精确版本引用和 R12 并发发布。D12 已由用户确认最后发起请求决定当前结果。局部语义、业务发现、契约参考模型与评估器的实测和限制见[复审修复记录](progress/M1-设计复审修复记录.md)，已有 C# 实验按历史保留。初版语言深度、worker/存储恢复、真实项目加载与产品验收仍待完成，M1 基线未冻结、G1 未通过。
 
+本次功能方案入口：[业务与技术双线分析实现方案](CodeCartia-业务与技术双线分析实现方案.md)（0.2-reviewed，2026-11-26；复审同步于 2026-12-03）。[双线分析详细设计](design/README.md)现为四份 0.2-draft 草案；[11 项复审问题](progress/双线分析-详细设计复审问题清单.md)已作设计修订并补独立反例，新增规格待执行。[历史审查记录](progress/双线分析-方案审查与详细设计记录.md)保留前轮依据。产品尚未实施或冻结，现行契约版本及 M1/G1 状态不变。
+
 ## 阅读顺序与路径对照
 
 最新执行入口：[G1 工程加载与进程恢复验证](progress/G1-工程加载与进程恢复验证.md)。本批增加两条语言的静态完整工程切片、独立预期/拒错、新鲜度核对及真实进程/SQLite 恢复实验；[工程加载模式与预算](capabilities/M1-工程加载实验模式与预算.md)记录探索边界，不冻结首版支持和产品预算。
@@ -34,13 +36,16 @@
 | 20 | M1-04 Ubuntu 虚拟机环境核对 | [Ubuntu 核对记录](progress/M1-04-Ubuntu环境核对.md)、[原始输出](progress/M1-04-Ubuntu环境原始报告.txt) | 系统/资源/工具观察及容器安装预览记录；后续容器准备不阻塞初版，实际安装与镜像验证未执行 |
 | 21 | 并发发布决定 | [D12](decisions/D12-并发分析当前快照.md) | 最后登记请求的发布世代、历史结果与失败/取消行为，用户已确认 |
 | 22 | 初版语言验证范围 | [D13](decisions/D13-初版语言验证范围.md) | 用户确认只验证 JS/TS 与 Python，Java、C#、C、C++ 整体延后；环境、阶段门槛与后续恢复条件 |
+| 23 | 双线分析实现方案与详细设计 | [实现方案](CodeCartia-业务与技术双线分析实现方案.md)、[详细设计入口](design/README.md) | 两类总览、场景业务/代码联动；模块/存储、事实/算法、查询/交互与验证工作包；尚未实施 |
+| 24 | 双线分析方案审查记录 | [审查与详细设计记录](progress/双线分析-方案审查与详细设计记录.md) | 本轮发现与修订、保留约束、文档检查和实施前待测项 |
+| 25 | 双线分析详细设计复审问题与修订 | [复审问题清单](progress/双线分析-详细设计复审问题清单.md) | 11 项设计修订、逐项落点与待执行的 ALG/QI/DL-V 规格；不计为实现通过 |
 
 看完第 5 步的业务样例后，回到设计方案，按第 6、7、8、13 章深入理解关系与证据模型、跨工程链路、数据管理与 AI、跨项目规则改进，再补读第 5、9、10、12 章的支持范围、执行边界、质量验收和待验证问题。
 
-进入子目录时，先读对应 README：[docs/diagrams/README.md](diagrams/README.md)、[docs/prototype/README.md](prototype/README.md)、[docs/contracts/README.md](contracts/README.md)、[docs/progress/README.md](progress/README.md)、[docs/acceptance/README.md](acceptance/README.md)、[docs/capabilities/README.md](capabilities/README.md)、[docs/decisions/README.md](decisions/README.md)。图解与体验原型的维护方式见各自 README。
+进入子目录时，先读对应 README：[docs/design/README.md](design/README.md)、[docs/diagrams/README.md](diagrams/README.md)、[docs/prototype/README.md](prototype/README.md)、[docs/contracts/README.md](contracts/README.md)、[docs/progress/README.md](progress/README.md)、[docs/acceptance/README.md](acceptance/README.md)、[docs/capabilities/README.md](capabilities/README.md)、[docs/decisions/README.md](decisions/README.md)。图解与体验原型的维护方式见各自 README。
 
 ## 目录与验收边界
 
-本目录包含文档索引和四份设计/审查/推进/验收主文档，以及 `diagrams/`、`prototype/`、`contracts/` 和四个追踪子目录 `capabilities/`、`acceptance/`、`decisions/`、`progress/`。内容具体以各目录 README 为准；`contracts/` 当前为 M1-02 四份统一契约、M1-03 worker 主协议及独立正反例/实验规格草案。协议实现与初版 JS/TS、Python 接入待完成，延后语言的契约扩展位置保留。体验原型使用模拟关系与真实示例位置，不进行自动分析。当前设计以 v0.6 及 2026-11-12 的 D13 范围调整为准；文档修订、图解、体验原型、覆盖登记或契约草案交付不代表实现通过。核心验收采用自动静态分析，AI 解释与人工调整另报；业务场景和步骤是阅读主线，角色与授权通过有据绑定解释这些动作，反查使用同一套关系。代码行为、业务含义与运行事实分别表达。
+本目录包含文档索引、四份既有设计/审查/推进/验收主文档、业务与技术双线分析实现方案及其 `design/` 详细设计，以及 `diagrams/`、`prototype/`、`contracts/` 和四个追踪子目录 `capabilities/`、`acceptance/`、`decisions/`、`progress/`。内容具体以各目录 README 为准；`contracts/` 当前为 M1-02 四份统一契约、M1-03 worker 主协议及独立正反例/实验规格草案。协议实现与初版 JS/TS、Python 接入待完成，延后语言的契约扩展位置保留。体验原型使用模拟关系与真实示例位置，不进行自动分析。双线详细设计在 v0.6 与 D13 的范围内细化功能；拟议事实 schema 0.3 尚未升版或迁移，现行草案/实验仍为 0.2。文档修订、图解、体验原型、覆盖登记或契约草案交付不代表实现通过。核心验收采用自动静态分析，AI 解释与人工调整另报；业务场景和步骤是阅读主线，角色与授权通过有据绑定解释这些动作，反查使用同一套关系。代码行为、业务含义与运行事实分别表达。
 
 98%／90% 数值仍需基准验证，不直接套用于新增业务/权限能力。传播与业务/授权模式表、计算预算、样本和各分项门槛须在 M1 冻结；本目录已有环境盘点，尚无完整原型验收或产品验收报告。安装说明、实测能力矩阵、扩展指南与质量报告将在相应实现完成后补充。

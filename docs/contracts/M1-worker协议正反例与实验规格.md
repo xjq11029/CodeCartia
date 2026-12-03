@@ -95,12 +95,12 @@ wireRecordKey 与 FactRef 同键，含 kind、逻辑 ID、revisionId、snapshotI
 | W-L04-P / REQ21 | 所有校验已通过且宿主先原子封存完成；上层取消后来到达 | 保留 sealed_completed；HostCancelResult.status=already_terminal，通常无需向 worker 发送取消；已合法发布结果不回滚 | 用 worker cancel.ack 当宿主返回值；迟到取消抹去已发布结果或按 worker 壁钟重排裁决 |
 | W-L05-P / REQ21 | task.finished 已收到但仍 validating，随后 cancel 在校验/封存竞争中先被接受 | sealed_cancelled，验证回调不得再次封存完成或发布 | 仅“收到 finished”就返回 already_terminal；异步验证后绕过取消锁 |
 | W-L06-N / REQ21 | 相同终结重发；独立变体 outcome/清单变化；分别在 open/validating 与 sealed 后发送 | 同内容重发幂等、不二次发布；变化终结在未封存时 sealed_failed，在已封存时保留原裁决并诊断审计；重复取消不重新封存 | 变化终结在 open 时只记录不失败，已 sealed 被第二条终结改写，或重复发布两次 |
-| W-L07-P/N / REQ21 | 相同 analyze 身份与冻结载荷重发；变体同 attempt 改输入/规则指纹 | 相同请求按协议幂等，不启动两个独立副作用；冲突载荷拒绝，变化需新 attempt 和相应 snapshot | 同隔离键悄悄启动两次，或让重试混合版本 |
-| W-L08-N / REQ22 | 已 sealed_completed、尚未持久化/发布时，必要输入变化；另有存储事务失败变体 | 宿主执行终态仍 sealed_completed；撤销 publication 资格并隔离本次结果，记录发布失败/输入变化，旧可见快照保持（输入变化才标其相关证据 stale）；新任务使用新 attempt | 把 sealed_completed 逆转为 sealed_failed，或因执行已完成仍发布混合版本/未持久化结果 |
+| W-L07-P/N / REQ21 | 相同 analyze 身份与冻结载荷重发；变体同 attempt 改输入/规则指纹 | 相同请求幂等；冲突载荷拒绝。输入或配置/规则变化需登记新 requestId、snapshotId、requestGeneration 及新 attempt；仅同冻结输入的失败尝试可在原请求下重试 | 同隔离键启动两次，或仅换 attempt/snapshot 却沿用旧请求世代承载新输入 |
+| W-L08-N / REQ22 | 已 sealed_completed、尚未持久化/发布时，必要输入变化；另有存储事务失败变体 | 执行终态保持 sealed_completed；撤销发布资格并隔离结果，保留旧可见快照。输入变化时旧相关证据 stale，新分析登记新请求/快照/世代；仅存储失败且输入未变时可对同一封存结果重验发布事务，仍比较最新世代 | 逆转执行终态；因执行完成而发布混合版本；存储重试绕过后来登记的新请求 |
 | W-L09-P/N / REQ21 | 明确协商的一个 worker 进程承载两个活动任务；其中一个已取消但停止期限届满，需要进程级强制结束 | 取消者保持 sealed_cancelled；同进程其他未封存 attempt 封存 failed 并记录关联进程/终止原因，已封存裁决不逆转；所有相关快照依赖受限。任务级停止只有实际隔离模型有据支持时单独验证 | 只报告取消者而让同进程其他任务假装继续运行；无隔离证据承诺只终止一个任务 |
 | W-L10-P/N / R12 | 同输入/scope 的 req1 和 req2 选择不同规则，req2 后发先完成；另在 req1 eligible 后、提交前登记 req2 | 同槽位最新世代 req2 可发布；req1 sealed_completed 保留但结果 historical；最终比较与切换为单一原子动作 | 根据最后完成者发布；以 profile 不同拆槽；预检后无条件写入 |
 | W-L11-P/N / R12 | 最新 req2 登记后被拒绝/取消/超时/失败或 partial；req1 随后完成；另恢复宿主状态 | 最新世代不回退，req1 不补位，原 current 保留并按输入标过期；恢复必须保留最新请求及终态 | 从“最大成功世代”恢复或最新失败后自动授权旧请求 |
-| W-L12-P/N / R12 | 同请求重发/内部重试，另有新的用户请求和两个独立槽位 | 重发不增世代、内部重试不越过更新请求、旧 attempt 隔离；新用户请求增世代；独立槽位互不阻塞 | 旧 attempt 借同世代复活，或给无关范围强加同一最新请求 |
+| W-L12-P/N / R12 | 同请求重发/同冻结输入内部重试，另有输入变化自动重析、新用户请求和两个独立槽位 | 重发不增世代；同冻结输入的失败重试使用新 attempt 且不越过更新请求；输入变化自动重析与新用户请求均登记新 requestId/snapshotId/generation；独立槽位互不阻塞 | 旧 attempt 借同世代复活，输入变化后沿原世代换载荷，或给无关范围强加同一最新请求 |
 
 宿主 HostAttemptRecord.decision、上层取消返回 HostCancelResult 与 worker task.finished.outcome/cancel.ack 分开记录；词表遵循主草案。取消与完成的结果以宿主同 attempt 的原子接受裁决为准。实验必须覆盖两种先后和“finished 已收、校验未完”的第三种窗口，不能只验证没有竞态的直线序列。执行封存不可逆，后续发布失败是独立结果，不改变既有裁决。
 
