@@ -8,7 +8,7 @@ const object = (props = {}, open = false) => ({ t: 'object', props: new Map(Obje
 const array = items => ({ t: 'array', items });
 const undef = () => literal(undefined);
 const truth = value => value?.t === 'literal' ? Boolean(value.value) : ['object', 'array', 'function', 'ref', 'model', 'row', 'form', 'namespace'].includes(value?.t) ? true : undefined;
-const show = value => value?.t === 'literal' ? JSON.stringify(value.value) ?? 'undefined' : value?.t === 'unknown' ? value.text : value?.t === 'function' ? value.fact?.label || '回调' : value?.t || '未知';
+const show = (value, depth = 0) => value?.t === 'literal' ? JSON.stringify(value.value) ?? 'undefined' : value?.t === 'unknown' ? value.text : value?.t === 'function' ? value.fact?.label || '回调' : value?.t === 'object' && depth < 1 ? `{ ${[...value.props].slice(0, 8).map(([key, item]) => `${key}: ${show(item, depth + 1)}`).join(', ')}${value.props.size > 8 ? ', …' : ''} }` : value?.t || '未知';
 const clean = value => value.replaceAll('?.', '.').replaceAll('!', '').replace(/\s+/g, '');
 class Environment {
   constructor(parent, record, instance) { this.parent = parent; this.record = record || parent?.record; this.instance = instance || parent?.instance; this.values = new Map(); }
@@ -22,12 +22,17 @@ class Environment {
 export class ReaderTrace {
   constructor(ctx) {
     this.ctx = ctx; this.modules = new Map(); this.instances = []; this.active = null; this.setupBudget = 0;
-    this.factByStart = new Map(); this.entries = new Map(ctx.script.functionEntries.map(entry => [entry.fn.id, entry]));
-    for (const node of ctx.nodes) if (node.start !== undefined) {
-      const key = `${node.fileId}:${node.start}`;
-      if (!this.factByStart.has(key)) this.factByStart.set(key, []);
-      this.factByStart.get(key).push(node);
+    this.valueIds = new WeakMap(); this.valueSequence = 0; this.readSet = null;
+    if (!ctx.traceIndex) {
+      const factByStart = new Map();
+      for (const node of ctx.nodes) if (node.start !== undefined) {
+        const key = `${node.fileId}:${node.start}`;
+        if (!factByStart.has(key)) factByStart.set(key, []);
+        factByStart.get(key).push(node);
+      }
+      ctx.traceIndex = { factByStart, entries: new Map(ctx.script.functionEntries.map(entry => [entry.fn.id, entry])) };
     }
+    this.factByStart = ctx.traceIndex.factByStart; this.entries = ctx.traceIndex.entries;
   }
   fact(node, env, kind) {
     if (env.record.synthetic || !node) return;
@@ -36,7 +41,7 @@ export class ReaderTrace {
   text(node, env) { return node?.getText(env.record.ast) || ''; }
   record(fact, conditions = [], depth = 0, binding, role) {
     if (!this.active || !fact) return;
-    if (this.active.trace.length >= 360) { this.active.truncated = true; return; }
+    if (this.active.trace.length >= 1800) { this.active.truncated = true; return; }
     const conditionsAll = [...new Set([...conditions])];
     this.active.trace.push({ nodeId: fact.id, depth, conditions: conditionsAll, binding, role: role || fact.kind });
     this.active.nodeIds.add(fact.id);
@@ -47,7 +52,9 @@ export class ReaderTrace {
   }
   get(value, key, conditions = [], depth = 0) {
     if (!value) return unknown(String(key));
+    if (this.readSet) this.readSet.add(this.valueKey(value, key));
     if (value.t === 'namespace') return this.export(value.record, key);
+    if (value.t === 'external') return { ...value, name: `${value.name}.${key}` };
     if (value.t === 'ref' && key === 'value') return value.value;
     if (value.t === 'computed' && key === 'value') return this.invoke(value.fn, [], conditions, depth + 1);
     if (value.t === 'field-ref' && key === 'value') return this.get(value.object, value.key, conditions, depth);
@@ -63,9 +70,14 @@ export class ReaderTrace {
   }
   put(value, key, next) {
     if (!value) return;
+    this.active?.changed.add(this.valueKey(value, key));
     if (value.t === 'ref' && key === 'value') value.value = next;
     else if (value.t === 'field-ref' && key === 'value') this.put(value.object, value.key, next);
     else if (value.props) value.props.set(key, next);
+  }
+  valueKey(value, key) {
+    if (!this.valueIds.has(value)) this.valueIds.set(value, ++this.valueSequence);
+    return `${this.valueIds.get(value)}:${key}`;
   }
   bind(name, value, env, declare = true) {
     if (ts.isIdentifier(name)) env.set(name.text, value, declare);
@@ -86,6 +98,8 @@ export class ReaderTrace {
     const env = new Environment(null, record, instance);
     if (!instance) this.modules.set(record.file.id, env);
     if (instance) instance.env = env;
+    const active = this.active;
+    if (!instance) this.active = null;
     for (const statement of record.ast.statements) if (ts.isFunctionDeclaration(statement) && statement.name) env.set(statement.name.text, this.function(statement, env), true);
     for (const statement of record.ast.statements) {
       if (ts.isImportDeclaration(statement)) {
@@ -102,6 +116,7 @@ export class ReaderTrace {
         if (ts.isBinaryExpression(expression) && /^(module\.)?exports/.test(this.text(expression.left, env))) this.eval(expression.right, env);
       }
     }
+    if (!instance) this.active = active;
     return env;
   }
   export(record, name) {
@@ -115,7 +130,10 @@ export class ReaderTrace {
     return binding.init ? this.eval(binding.init, env) : unknown(name);
   }
   createInstance(fileId, props = object(), parent, component) {
-    if (this.instances.length >= 45 || parent?.ancestry.includes(fileId)) return null;
+    if (this.instances.length >= 45 || parent?.ancestry.includes(fileId)) {
+      if (!this.ctx.diagnostics.some(d => d.code === 'COMPONENT_BOUNDARY' && d.fileId === fileId)) this.ctx.diagnostic('COMPONENT_BOUNDARY', '组件数量或递归边界：此使用位置未继续展开。', fileId);
+      return null;
+    }
     const descriptor = this.ctx.vue.get(fileId), record = this.ctx.script.records.get(fileId);
     if (!descriptor || !record) return null;
     const instance = { id: `i${this.instances.length}`, descriptor, props, parent, component, ancestry: [...(parent?.ancestry || []), fileId], lifecycles: [], exposed: object() };
@@ -140,17 +158,29 @@ export class ReaderTrace {
   }
   assign(node, value, env, conditions, depth) {
     node = this.ctx.script.unwrap(node);
-    if (ts.isIdentifier(node)) env.set(node.text, value);
+    if (ts.isIdentifier(node)) {
+      const previous = env.get(node.text);
+      if (env.record.synthetic && previous.t === 'ref') this.put(previous, 'value', value);
+      else env.set(node.text, value);
+    }
     else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) this.put(this.eval(node.expression, env, conditions, depth), ts.isPropertyAccessExpression(node) ? node.name.text : show(this.eval(node.argumentExpression, env)).replace(/^"|"$/g, ''), value);
   }
   eval(node, env, conditions = [], depth = 0) {
-    if (!node || depth > 30 || (!this.active && ++this.setupBudget > 14000)) return unknown('分析预算');
+    if (!node) return undef();
+    if (depth > 30 || (!this.active && ++this.setupBudget > 14000)) {
+      if (this.active) this.active.truncated = true;
+      else if (!this.ctx.diagnostics.some(d => d.code === 'SETUP_BUDGET' && d.fileId === env.record.file.id)) this.ctx.diagnostic('SETUP_BUDGET', '局部初始化超过抽象解释预算，部分绑定保持未知。', env.record.file.id);
+      return unknown('分析预算');
+    }
     node = this.ctx.script.unwrap(node);
     if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return literal(ts.isNumericLiteral(node) ? Number(node.text) : node.text);
     if (node.kind === ts.SyntaxKind.TrueKeyword) return literal(true);
     if (node.kind === ts.SyntaxKind.FalseKeyword) return literal(false);
     if (node.kind === ts.SyntaxKind.NullKeyword) return literal(null);
-    if (ts.isIdentifier(node)) return node.text === 'undefined' ? undef() : env.get(node.text);
+    if (ts.isIdentifier(node)) {
+      const value = node.text === 'undefined' ? undef() : env.get(node.text);
+      return env.record.synthetic && ['ref', 'computed', 'field-ref'].includes(value?.t) ? this.get(value, 'value', conditions, depth) : value;
+    }
     if (ts.isFunctionLike(node)) return this.function(node, env);
     if (ts.isObjectLiteralExpression(node)) {
       const value = object();
@@ -182,8 +212,11 @@ export class ReaderTrace {
       if ([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(op)) {
         const condition = op === ts.SyntaxKind.QuestionQuestionToken ? left.t === 'literal' ? left.value == null : left.t === 'unknown' ? undefined : false : truth(left);
         const useRight = op === ts.SyntaxKind.BarBarToken ? condition === false : condition === true;
-        if (condition !== undefined) return useRight ? this.eval(node.right, env, conditions, depth + 1) : left;
-        return this.eval(node.right, env, [...conditions, op === ts.SyntaxKind.AmpersandAmpersandToken ? this.text(node.left, env) : `候选分支：${this.text(node.left, env)}`], depth + 1);
+      if (condition !== undefined) return useRight ? this.eval(node.right, env, conditions, depth + 1) : left;
+        const right = this.eval(node.right, env, [...conditions, op === ts.SyntaxKind.AmpersandAmpersandToken ? this.text(node.left, env) : `候选分支：${this.text(node.left, env)}`], depth + 1);
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken) return right;
+        // Unknown || fallback is not the fallback alone: preserve possible loaded fields.
+        return { t: 'unknown', text: this.text(node, env), props: new Map(right?.props || []), item: left.item || right?.item };
       }
       const right = this.eval(node.right, env, conditions, depth + 1);
       if (left.t === 'literal' && right.t === 'literal') {
@@ -194,6 +227,11 @@ export class ReaderTrace {
       return unknown(this.text(node, env));
     }
     if (ts.isCallExpression(node)) return this.call(node, env, conditions, depth);
+    if (ts.isNewExpression(node) && this.text(node.expression, env) === 'Promise') {
+      const executor = this.eval(node.arguments?.[0], env, conditions, depth);
+      this.invoke(executor, [{ t: 'external', name: 'resolve' }, { t: 'external', name: 'reject' }], conditions, depth + 1);
+      return { t: 'promise', value: unknown('Promise 结果') };
+    }
     if (ts.isTemplateExpression(node)) {
       let text = node.head.text;
       for (const span of node.templateSpans) text += show(this.eval(span.expression, env, conditions, depth + 1)).replace(/^"|"$/g, '') + span.literal.text;
@@ -224,19 +262,27 @@ export class ReaderTrace {
     if (fact?.kind === 'storage' || (['model', 'row'].includes(receiver?.t) && storage.includes(member))) {
       const resource = fact?.meta.resource || receiver.resource;
       const operation = fact?.meta.operation || member;
-      if (fact?.kind !== 'storage' && this.active) this.record(this.dynamicFact(node, env, 'storage', `${resource}.${operation}`, { resource, operation, contextId: this.active.id }), conditions, depth);
-      const row = { t: 'row', resource, open: true, props: new Map(args[0]?.props || []) };
+      const storageFact = fact?.kind === 'storage' ? fact : this.active ? this.dynamicFact(node, env, 'storage', `${resource}.${operation}`, { resource, operation, contextId: this.active.id }) : undefined;
+      if (fact?.kind !== 'storage' && storageFact) this.record(storageFact, conditions, depth);
+      if (this.active && storageFact) {
+        const isWrite = /^(create|bulkCreate|update|destroy|save|upsert)$/.test(operation);
+        const fields = value => [...(value?.props || [])].filter(([, v]) => v.t === 'literal' && v.value !== undefined).map(([field, value]) => ({ field, value: value.value }));
+        this.active.effects.push({ nodeId: storageFact.id, resource, projectId: storageFact.projectId, operation, write: isWrite, fields: fields(isWrite ? args[0] : this.get(args[0], 'where')), conditions: [...conditions] });
+      }
+      const row = { t: 'row', resource, open: true, props: new Map(/^(create|bulkCreate)$/.test(operation) ? args[0]?.props || [] : []) };
       if (operation === 'findAll') return { t: 'unknown', text: `${resource} 查询结果集合`, props: new Map(), item: row };
       if (operation === 'findAndCountAll') return object({ count: unknown('总数'), rows: { t: 'unknown', text: `${resource} 查询结果集合`, props: new Map(), item: row } });
       return row;
     }
     if (receiver?.t === 'response' && ['send', 'json'].includes(member)) { receiver.body = args[0]; return args[0]; }
     if (receiver?.t === 'response') return receiver;
+    if (receiver?.t === 'external' && receiver.library === 'element-plus' && receiver.name === 'ElMessageBox' && member === 'confirm') return { t: 'promise', value: literal(true), condition: '用户确认；取消不调用成功回调' };
+    if (receiver?.t === 'promise' && member === 'then') return this.invoke(args[0], [receiver.value], [...conditions, receiver.condition || 'Promise 成功返回'], depth + 1);
     if (callee === 'require' && args[0]?.t === 'literal') {
       const target = this.ctx.resolveFile(env.record.file.id, args[0].value), record = target && this.ctx.script.records.get(target.id);
       return record ? record.exports.has('default') ? this.export(record, 'default') : { t: 'namespace', record } : { t: 'external', library: args[0].value, name: 'default' };
     }
-    const builtin = fn.t === 'external' ? fn.name : callee;
+    const builtin = fn.t === 'external' && fn.library === 'vue' ? fn.name : ['defineProps', 'withDefaults', 'defineExpose'].includes(callee) && env.instance ? callee : '';
     if (builtin === 'defineProps') return env.instance?.props || object({}, true);
     if (builtin === 'withDefaults') { const result = object(Object.fromEntries(args[1]?.props || [])); for (const [key, value] of args[0]?.props || []) result.props.set(key, value); return result; }
     if (['ref', 'shallowRef'].includes(builtin)) return { t: 'ref', value: args[0] || undef() };
@@ -259,6 +305,14 @@ export class ReaderTrace {
     if (['String', 'Number', 'Boolean'].includes(callee)) return args[0]?.t === 'literal' ? literal(callee === 'String' ? String(args[0].value) : callee === 'Number' ? Number(args[0].value) : Boolean(args[0].value)) : unknown(this.text(node, env));
     if (receiver?.t === 'form' && member === 'validate') {
       if (this.active) this.active.notes.add('表单校验失败会停止提交；以下提交链以校验通过为条件。');
+      const definition = receiver.instance.descriptor.refs.find(ref => ref.name === receiver.name);
+      if (definition?.rules && this.active) {
+        const rules = this.expression(definition.rules, receiver.instance.env);
+        const required = [...(rules.props || [])].filter(([, items]) => items.items?.some(item => truth(this.get(item, 'required')) === true)).map(([key]) => receiver.instance.descriptor.fields.find(field => clean(field.meta.model).split('.').at(-1) === key)?.label || key);
+        if (required.length) this.active.notes.add(`表单必填：${required.join('、')}。`);
+        const source = this.ctx.nodes.find(n => n.fileId === receiver.instance.descriptor.file.id && n.kind === 'assignment' && n.meta.target === definition.rules);
+        this.record(source, [...conditions, '表单规则声明'], depth + 1);
+      }
       return this.invoke(args[0], [literal(true)], [...conditions, '表单校验通过'], depth + 1);
     }
     if (['map', 'filter', 'find', 'forEach', 'some', 'every'].includes(member) && args[0]?.t === 'function') {
@@ -273,9 +327,9 @@ export class ReaderTrace {
   }
   invoke(fn, args = [], conditions = [], depth = 0, callsite) {
     if (fn?.t !== 'function') return unknown('未解析回调');
-    if (depth > 26 || (this.active && ++this.active.calls > 180)) { if (this.active) this.active.truncated = true; return unknown('展开深度或调用预算'); }
+    if (depth > 30 || (this.active && ++this.active.calls > 450)) { if (this.active) this.active.truncated = true; return unknown('展开深度或调用预算'); }
     this.record(fn.fact, conditions, depth, fn.node.parameters.map((p, i) => `${p.name.getText(fn.env.record.ast)} ← ${show(args[i])}`).join('；'));
-    if (callsite && fn.fact && this.active) this.ctx.addEdge(callsite.id, fn.fact.id, 'context-call', '当前入口的回调/函数绑定', [{ fileId: callsite.fileId, line: callsite.line, endLine: callsite.endLine }], conditions.join('；'), 'static', this.active.id);
+    if (callsite && fn.fact && this.active?.id.startsWith('scenario:')) this.ctx.addEdge(callsite.id, fn.fact.id, 'context-call', '当前入口的回调/函数绑定', [{ fileId: callsite.fileId, line: callsite.line, endLine: callsite.endLine }], conditions.join('；'), 'static', this.active.id);
     const env = new Environment(fn.env);
     for (let i = 0; i < fn.node.parameters.length; i++) {
       const p = fn.node.parameters[i]; let arg = args[i] || undef();
@@ -330,7 +384,7 @@ export class ReaderTrace {
   }
   start(id, action) {
     const previous = this.active;
-    this.active = { id, trace: [], nodeIds: new Set(), notes: new Set(), calls: 0, truncated: false };
+    this.active = { id, trace: [], nodeIds: new Set(), notes: new Set(), effects: [], changed: new Set(), calls: 0, truncated: false };
     try { action(); } catch (error) { this.active.notes.add(`局部展开中断：${error.message}`); this.active.truncated = true; }
     const result = this.active; this.active = previous; return result;
   }
@@ -346,6 +400,23 @@ export class ReaderTrace {
     this.record(event, event.conditions, 0);
     const value = this.expression(event.meta.expression, instance.env, event.conditions, 1);
     if (value?.t === 'function') this.invoke(value, [unknown(`事件参数：${event.label}`)], event.conditions, 1, event);
+    this.renderChanges();
+  }
+  renderChanges() {
+    const active = this.active;
+    if (!active?.changed.size) return;
+    for (const instance of this.instances) for (const binding of [...instance.descriptor.bindings, ...instance.descriptor.fields, ...instance.descriptor.containers]) {
+      const expression = binding.meta.expression || binding.meta.model;
+      if (!expression) continue;
+      const reads = new Set(); this.readSet = reads;
+      this.start('render:dependency', () => this.expression(expression, instance.env));
+      this.readSet = null;
+      if ([...reads].some(key => active.changed.has(key))) this.record(binding, [...binding.conditions, '本步骤更新的状态参与此界面绑定；实际渲染由框架安排'], 0, expression, 'render-update');
+    }
+  }
+  visible(event, instance) {
+    return (event.conditions || []).filter(c => !c.startsWith('重复项：')).every(c => truth(this.expression(c, instance.env)) !== false)
+      && (event.meta.disabled || []).every(c => truth(this.expression(c, instance.env)) !== true);
   }
   openContainers() {
     return this.instances.flatMap(instance => instance.descriptor.containers.filter(container => truth(this.expression(container.meta.model, instance.env)) === true).map(container => ({ instance, container })));
@@ -363,18 +434,20 @@ export class ReaderTrace {
 function description(ctx, result, fallback) {
   const nodes = [...result.nodeIds].map(id => ctx.nodeMap.get(id));
   const requests = [...new Set(nodes.filter(n => n.kind === 'http-request').map(n => n.label))];
-  const writes = nodes.filter(n => n.kind === 'assignment' && !n.meta.declaration).map(n => `${n.meta.target} ← ${n.meta.value}`).slice(0, 12);
-  const resources = [...new Set(nodes.filter(n => n.kind === 'storage').map(n => n.label))];
-  return [fallback, requests.length && `请求：${requests.join('；')}。`, writes.length && `字段变化：${writes.join('；')}。`, resources.length && `数据操作：${resources.join('；')}。`].filter(Boolean).join('\n');
+  const fieldNames = new Map([...ctx.vue.values()].flatMap(d => d.fields).map(f => [`${f.fileId}:${clean(f.meta.model).split('.').at(-1)}`, f.label]));
+  const changed = [...new Set(nodes.filter(n => n.kind === 'assignment' && !n.meta.declaration).map(n => fieldNames.get(`${n.fileId}:${clean(n.meta.target).split('.').at(-1)}`)).filter(Boolean))];
+  const writes = nodes.filter(n => n.kind === 'storage' && /create|update|destroy|save/.test(n.meta.operation));
+  return [fallback, changed.length && `按代码中的条件回填或更新：${changed.join('、')}。`, writes.length && '涉及持久化记录的创建或更新，可在代码视图查看具体对象与条件。', requests.length > 0 && `包含 ${requests.length} 类接口请求；请求地址、参数与返回处理可在代码视图展开。`].filter(Boolean).join('\n');
 }
 export function buildScenarios(ctx, options) {
   const scenarios = [];
   const used = new Set([...ctx.vue.values()].flatMap(d => d.components.map(n => n.meta.componentFileId)));
   const roots = [...ctx.vue.values()].filter(d => options.entries?.length ? options.entries.some(entry => entry === d.file.path || entry === `${ctx.projects.find(p => p.id === d.file.projectId).name}:${d.file.path}`) : !used.has(d.file.id) && /(^|\/)(views|pages)\//.test(d.file.path));
   if (options.entries?.length && !roots.length) throw new Error('--entry 未匹配到已加载 Vue 页面。');
-  const makeStep = (id, label, trigger, result, fallback, after = []) => ({ id, label, trigger, nodeIds: [...result.nodeIds], conditions: [], description: description(ctx, result, fallback), trace: result.trace, notes: [...result.notes], truncated: result.truncated, after });
+  const makeStep = (id, label, trigger, result, fallback, after = []) => ({ id, label, trigger, nodeIds: [...result.nodeIds], conditions: [], description: description(ctx, result, fallback), trace: result.trace, notes: [...result.notes], effects: result.effects, truncated: result.truncated, after });
   for (const descriptor of roots) {
     const topEvents = descriptor.events.filter(e => !e.meta.containerId && e.meta.event === 'click');
+    if (topEvents.length > 30) ctx.diagnostic('ENTRY_BUDGET', `页面有 ${topEvents.length} 个点击入口，本预览展开前 30 个，其余保留模板事实。`, descriptor.file.id);
     for (const entry of topEvents.slice(0, 30)) {
       const runtime = new ReaderTrace(ctx), root = runtime.createInstance(descriptor.file.id);
       if (!root) continue;
@@ -385,7 +458,7 @@ export function buildScenarios(ctx, options) {
       steps.push(makeStep(opened.id, entry.label, '用户点击', opened, `点击「${entry.label}」，展开当前事件实际绑定的处理逻辑。`, [init.id]));
       const containers = runtime.openContainers();
       for (const { instance, container } of containers) {
-        const fields = instance.descriptor.fields.filter(f => f.meta.containerId === container.id);
+        const fields = instance.descriptor.fields.filter(f => f.meta.containerId === container.id && (f.meta.disabled || []).every(c => truth(runtime.expression(c, instance.env)) !== true));
         if (fields.length) {
           const form = runtime.start(`${id}:fields:${container.id}`, () => runtime.edit(fields, instance));
           steps.push(makeStep(form.id, `填写表单：${fields.slice(0, 5).map(f => f.label).join('、')}${fields.length > 5 ? '等' : ''}`, '用户输入', form, '这些字段可由用户编辑；字段显隐和必填规则以对应源码为依据。', [opened.id]));
@@ -394,9 +467,11 @@ export function buildScenarios(ctx, options) {
         for (const event of events.sort((a, b) => (a.meta.event === 'change' ? -1 : 0) - (b.meta.event === 'change' ? -1 : 0))) {
           // Each alternative starts from the same entry state: save/edit callbacks must not leak across cases.
           const branch = new ReaderTrace(ctx), branchRoot = branch.createInstance(descriptor.file.id);
-          branch.start('preparation', () => { branch.mounted(); branch.event(entry, branchRoot); });
+          branch.start('preparation:init', () => branch.mounted());
+          branch.start('preparation:entry', () => branch.event(entry, branchRoot));
           const branchInstance = branch.instances.find(i => i.id === instance.id);
-          if (!branchInstance) continue;
+          if (!branchInstance || !branch.visible(event, branchInstance)) continue;
+          branch.start('preparation:fields', () => branch.edit(fields, branchInstance));
           const result = branch.start(`${id}:event:${event.id}`, () => branch.event(event, branchInstance));
           steps.push(makeStep(result.id, event.meta.event === 'change' ? `选择${event.label}` : event.label, event.meta.event === 'change' ? '用户选择（可选）' : '用户点击', result, event.meta.event === 'change' ? '从已加载选项取值并应用字段变化；具体取值取决于用户选择。' : `在当前弹窗上下文中点击「${event.label}」。`, [opened.id]));
         }
@@ -405,14 +480,24 @@ export function buildScenarios(ctx, options) {
     }
   }
   // Independent API and scheduler entries retain their own trigger identity.
-  for (const entry of ctx.nodes.filter(n => n.kind === 'route' || (n.kind === 'trigger' && n.meta.triggerType === 'cron')).slice(0, 550)) {
+  const backendEntries = ctx.nodes.filter(n => ['route', 'trigger', 'event-listener'].includes(n.kind));
+  if (backendEntries.length > 650) ctx.diagnostic('ENTRY_BUDGET', `有 ${backendEntries.length} 个接口/异步入口，本预览展开前 650 个，其余保留事实。`);
+  for (const entry of backendEntries.slice(0, 650)) {
     const runtime = new ReaderTrace(ctx), target = runtime.entries.get(entry.meta.handlerId);
     if (!target) continue;
     const id = `scenario:${entry.id}`, result = runtime.start(`${id}:entry`, () => {
       runtime.record(entry, [], 0);
-      runtime.invoke(runtime.function(target.node, runtime.module(target.record)), entry.kind === 'route' ? [object({ body: unknown('请求体'), query: unknown('查询参数') }), { t: 'response' }, unknown('next')] : [], ['独立入口；具体参数与运行条件待定'], 1);
+      const env = runtime.module(target.record);
+      let parent = target.fn.meta.ownerId;
+      while (parent) {
+        const owner = runtime.entries.get(parent);
+        if (!owner) break;
+        for (const parameter of owner.node.parameters) runtime.bind(parameter.name, unknown(`异步注册时捕获：${parameter.name.getText(owner.record.ast)}`), env);
+        parent = owner.fn.meta.ownerId;
+      }
+      runtime.invoke(runtime.function(target.node, env), entry.kind === 'route' ? [object({ body: unknown('请求体'), query: unknown('查询参数') }), { t: 'response' }, unknown('next')] : [unknown('消息/回调参数')], [...entry.conditions, '独立入口；具体参数与运行条件待定'], 1);
     });
-    scenarios.push({ id, title: entry.kind === 'route' ? `${entry.meta.method} ${entry.meta.fullPaths?.[0] || entry.meta.path}` : entry.label, projectId: entry.projectId, fileId: entry.fileId, entryIds: [entry.id], steps: [makeStep(result.id, entry.kind === 'route' ? '处理接口请求' : '按调度条件扫描与触发', entry.kind === 'route' ? 'HTTP 请求' : '定时触发', result, '保留条件、数据操作和后续调用；独立入口不表示先前操作自动调用它。')], relatedIds: [], kind: entry.kind });
+    scenarios.push({ id, title: entry.kind === 'route' ? `${entry.meta.method} ${entry.meta.fullPaths?.[0] || entry.meta.path}` : `${entry.label} · ${ctx.files.find(f => f.id === entry.fileId)?.path}`, projectId: entry.projectId, fileId: entry.fileId, entryIds: [entry.id], steps: [makeStep(result.id, entry.kind === 'route' ? '处理接口请求' : entry.kind === 'event-listener' ? '收到消息后处理' : '按时间与条件触发', entry.kind === 'route' ? 'HTTP 请求' : entry.kind === 'event-listener' ? '消息触发' : '定时触发', result, '保留条件、数据操作和后续调用；独立入口不表示先前操作自动调用它。')], relatedIds: [], kind: entry.kind });
   }
   ctx.scenarios = scenarios;
   ctx.integrations = [];
@@ -420,6 +505,19 @@ export function buildScenarios(ctx, options) {
   for (const scene of scenarios) {
     const ids = new Set(scene.steps.flatMap(s => s.nodeIds));
     for (const [routeId, target] of routeScenes) if (target.id !== scene.id && ids.has(routeId)) ctx.integrations.push({ from: scene.id, to: target.id, kind: 'request', label: scene.kind === 'interaction' ? '操作中请求此接口' : '调用接口', nodeIds: [routeId] });
+    for (const target of scenarios.filter(s => ['trigger', 'event-listener'].includes(s.kind))) if (target.id !== scene.id && ids.has(target.entryIds[0])) ctx.integrations.push({ from: scene.id, to: target.id, kind: 'registers', label: '注册后等待独立触发', nodeIds: target.entryIds });
+  }
+  const integrationsSeen = new Set();
+  for (const scene of scenarios) for (const step of scene.steps) for (const write of step.effects.filter(e => e.write && e.fields.length)) {
+    for (const target of scenarios.filter(s => s.kind === 'trigger')) for (const read of target.steps.flatMap(s => s.effects).filter(e => !e.write && e.resource === write.resource && e.projectId === write.projectId)) {
+      const common = write.fields.filter(field => read.fields.some(other => field.field === other.field && field.value === other.value));
+      const conflict = write.fields.some(field => read.fields.some(other => field.field === other.field && field.value !== other.value));
+      if (!common.length || conflict || scene.id === target.id) continue;
+      const key = `${scene.id}:${target.id}:${write.resource}:${JSON.stringify(common)}`;
+      if (integrationsSeen.has(key)) continue;
+      integrationsSeen.add(key);
+      ctx.integrations.push({ from: scene.id, to: target.id, kind: 'state-condition', label: `${write.resource}：写入与扫描条件相容（${common.map(f => `${f.field}=${JSON.stringify(f.value)}`).join('，')}）`, nodeIds: [write.nodeId, read.nodeId], conditions: [...write.conditions, ...read.conditions], caveat: '这是同类对象的状态筛选衔接；还需满足时间/设备等其余条件，不证明同一次运行或自动执行。' });
+    }
   }
   const resources = new Map();
   for (const scene of scenarios) for (const id of new Set(scene.steps.flatMap(s => s.nodeIds))) {

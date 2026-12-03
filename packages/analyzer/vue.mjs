@@ -21,8 +21,8 @@ export function extractVue(ctx) {
       ctx.addEdge(page.id, fact.id, 'contains', '页面声明', [{ fileId: file.id, line, endLine }]);
       return fact;
     }
-    function visit(node, conditions = [], fieldLabel = '', containerId) {
-      if (node.type !== 1) { for (const child of node.children || []) visit(child, conditions, fieldLabel, containerId); return; }
+    function visit(node, conditions = [], fieldLabel = '', containerId, disabled = []) {
+      if (node.type !== 1) { for (const child of node.children || []) visit(child, conditions, fieldLabel, containerId, disabled); return; }
       const attrs = {}, props = {}, events = [];
       let model, ownLabel = fieldLabel;
       for (const prop of node.props) {
@@ -32,17 +32,18 @@ export function extractVue(ctx) {
           if (['if', 'else-if', 'show'].includes(prop.name)) conditions = [...conditions, prop.exp?.content || prop.name];
           if (prop.name === 'for') conditions = [...conditions, `重复项：${prop.exp?.content}`];
           if (prop.name === 'bind' && name) props[camel(name)] = prop.exp?.content;
+          if (prop.name === 'bind' && name === 'disabled') disabled = [...disabled, prop.exp?.content || 'true'];
           if (prop.name === 'on' && name) events.push({ event: name, expression: prop.exp?.content || '' });
           if (prop.name === 'model') model = prop.exp?.content;
         }
       }
       ownLabel = attrs.label || fieldLabel;
-      const local = { tag: node.tag, attrs, props, model, containerId };
+      const local = { tag: node.tag, attrs, props, model, containerId, disabled };
       if (['el-dialog', 'el-drawer', 'dialog'].includes(node.tag)) {
         const fact = add(node, 'ui-container', attrs.title || props.title || node.tag, local, conditions);
         descriptor.containers.push(fact); containerId = fact.id; local.containerId = containerId;
       }
-      if (attrs.ref) descriptor.refs.push({ name: attrs.ref, tag: node.tag, model, containerId });
+      if (attrs.ref) descriptor.refs.push({ name: attrs.ref, tag: node.tag, model: props.model || model, rules: props.rules, containerId });
       if (components.has(node.tag)) {
         const fact = add(node, 'component', node.tag, { ...local, componentFileId: components.get(node.tag), ref: attrs.ref }, conditions);
         descriptor.components.push(fact);
@@ -55,7 +56,7 @@ export function extractVue(ctx) {
       for (const [name, expression] of Object.entries(props)) if (['data', 'visible', 'disabled'].includes(name)) descriptor.bindings.push(add(node, 'render-binding', `${node.tag}.${name} ← ${expression}`, { ...local, name, expression }, conditions));
       for (const child of node.children || []) {
         if (child.type === 5) descriptor.bindings.push(add(child, 'render-binding', child.content.content, { expression: child.content.content, containerId }, conditions));
-        else visit(child, conditions, ownLabel, containerId);
+        else visit(child, conditions, ownLabel, containerId, disabled);
       }
     }
     visit(template.ast);

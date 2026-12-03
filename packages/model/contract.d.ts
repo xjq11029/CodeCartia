@@ -7,15 +7,20 @@ export type Node = {
 };
 export type Edge = {
   id: string; from: string; to: string; kind: string; label: string;
-  evidence: Evidence[]; condition?: string; resolution: 'static' | 'candidate';
+  evidence: Evidence[]; condition?: string; resolution: 'static' | 'candidate'; contextId?: string;
 };
 export type SourceFile = { id: string; projectId: string; path: string; hash: string; text: string };
-export type Step = { id: string; label: string; description: string; trigger: string; nodeIds: string[]; conditions: string[] };
-export type Scenario = { id: string; title: string; projectId: string; fileId: string; entryIds: string[]; steps: Step[]; relatedIds: string[] };
+export type TraceItem = { nodeId: string; depth: number; conditions: string[]; binding?: string; role?: string };
+export type Effect = { nodeId: string; resource: string; projectId: string; operation: string; write: boolean; fields: { field: string; value: unknown }[]; conditions: string[] };
+export type Step = { id: string; label: string; description: string; trigger: string; nodeIds: string[]; conditions: string[]; trace: TraceItem[]; effects: Effect[]; notes: string[]; after: string[]; truncated: boolean };
+export type Scenario = { id: string; title: string; projectId: string; fileId: string; entryIds: string[]; steps: Step[]; relatedIds: string[]; kind: 'interaction' | 'route' | 'trigger' | 'event-listener' };
+export type Integration = { from: string; to: string; kind: 'request' | 'registers' | 'state-condition'; label: string; nodeIds: string[]; conditions?: string[]; caveat?: string };
 export type Report = {
   schemaVersion: 'codecartia-preview/1'; snapshotId: string; createdAt: string; origin: 'static';
   projects: { id: string; name: string; root: string; frameworks: Record<string,string> }[];
-  files: SourceFile[]; nodes: Node[]; edges: Edge[]; scenarios: Scenario[];
+  files: SourceFile[]; nodes: Node[]; edges: Edge[]; scenarios: Scenario[]; integrations: Integration[];
+  resources: { resource: string; projectId: string; readers: { scenarioId: string; nodeIds: string[] }[]; writers: { scenarioId: string; nodeIds: string[] }[] }[];
+  connections: { from: string; to: string; basePath: string }[];
   diagnostics: { code: string; message: string; fileId?: string; line?: number }[];
   coverage: { complete: false; supported: string[]; limitations: string[]; files: number; durationMs: number };
 };

@@ -1,12 +1,15 @@
 const VIEWS = [['overview', '业务总览'], ['scenarios', '业务场景'], ['technical', '技术总览'], ['code', '场景代码']];
-const KIND = { 'ui-event': '界面事件', lifecycle: '生命周期', 'http-request': 'HTTP 请求', route: '服务端路由', function: '函数', component: '组件', 'form-field': '表单字段', storage: '数据操作', import: '模块导入', condition: '条件', page: '页面', call: '调用', calls: '调用', renders: '渲染', 'http-match': 'HTTP 匹配', 'handles': '处理', 'contains': '包含', 'emits': '事件派发', 'event-handler': '事件处理' };
-const state = { report: null, error: '', loading: true, view: 'overview', project: '', query: '', sourceQuery: '', scenario: '', step: '', node: '', file: '', line: 1, endLine: 1, module: '', edgeKind: '', technicalQuery: '', limits: {}, pendingSnapshot: '', analyzing: false, analysisMessage: '', sourceWindow: null };
+const KIND = { 'ui-event': '界面事件', lifecycle: '生命周期', 'http-request': 'HTTP 请求', route: '服务端路由', function: '函数', component: '组件', 'form-field': '表单字段', storage: '数据操作', import: '模块导入', condition: '条件', page: '页面', call: '调用', calls: '调用', renders: '渲染', 'http-match': 'HTTP 匹配候选', 'handles': '处理', 'contains': '包含', 'emits': '事件派发', 'event-handler': '事件处理', assignment: '字段赋值', return: '返回结果', response: 'HTTP 响应', 'render-binding': '界面显示', 'context-call': '当前上下文调用', 'ui-container': '弹窗', trigger: '定时入口', 'event-listener': '消息入口', registers: '注册', triggers: '异步触发', message: '发送消息', error: '异常', 'storage-model': '数据模型' };
+const state = { report: null, error: '', loading: true, view: 'overview', project: '', query: '', entryKind: 'interaction', sourceQuery: '', scenario: '', step: '', node: '', file: '', line: 1, endLine: 1, module: '', edgeKind: 'integration', technicalQuery: '', limits: {}, pendingSnapshot: '', analyzing: false, analysisMessage: '', sourceWindow: null };
 let index = null;
 let searchTimer;
 let toastTimer;
 let analysisPoll;
 const app = document.getElementById('app');
 
+function append(parent, ...children) {
+  for (const child of children.flat(Infinity)) if (child != null && child !== false) parent.append(child instanceof Node ? child : document.createTextNode(String(child)));
+}
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -32,7 +35,7 @@ const currentStep = () => currentScenario()?.steps.find(step => step.id === stat
 const currentNode = () => index?.nodes.get(state.node);
 const inProject = item => !state.project || item.projectId === state.project;
 const textMatches = value => !state.query || String(value).toLocaleLowerCase().includes(state.query.toLocaleLowerCase());
-const scenarioMatches = scenario => inProject(scenario) && textMatches(`${scenario.title} ${fileName(scenario.fileId)} ${scenario.steps.map(step => `${step.label} ${step.description}`).join(' ')}`);
+const scenarioMatches = scenario => inProject(scenario) && (!state.entryKind || scenario.kind === state.entryKind || (state.entryKind === 'async' && ['trigger', 'event-listener'].includes(scenario.kind))) && textMatches(`${scenario.title} ${fileName(scenario.fileId)} ${scenario.steps.map(step => `${step.label} ${step.description}`).join(' ')}`);
 const limit = (key, fallback = 30) => state.limits[key] || fallback;
 function more(key, total, fallback = 30, noun = '项') {
   const count = limit(key, fallback);
@@ -104,7 +107,10 @@ async function loadReport() {
   try {
     const report = normalizeReport(await fetchJSON('/api/report'));
     state.report = report; state.pendingSnapshot = ''; state.analysisMessage = ''; state.limits = {}; state.sourceWindow = null;
+    if (!report.scenarios.some(s => s.kind === 'interaction')) state.entryKind = '';
     buildIndex(report); ensureSelection();
+    const linkedScene = new URLSearchParams(location.search).get('scene');
+    if (linkedScene && index.scenarios.has(linkedScene)) { state.project = ''; state.entryKind = 'interaction'; selectStep(linkedScene, '', 'scenarios'); }
   } catch (error) { state.error = error.message; }
   state.loading = false; render();
 }
@@ -148,10 +154,11 @@ function download() {
 function sidebar() {
   const projects = el('select', { class: 'project-select', id: 'project-filter', 'aria-label': '工程筛选', onchange: event => { state.project = event.target.value; state.module = ''; state.limits = {}; ensureSelection(); render(); } }, el('option', { value: '' }, '所有已登记工程'), state.report.projects.map(project => el('option', { value: project.id }, project.name)));
   projects.value = state.project;
+  const kinds = el('select', { class: 'project-select', 'aria-label': '入口类型', onchange: event => { state.entryKind = event.target.value; state.limits = {}; render(); } }, [['interaction', '页面操作'], ['route', '后端接口'], ['async', '调度与消息'], ['', '全部入口']].map(([value, label]) => el('option', { value }, label))); kinds.value = state.entryKind;
   const scenarios = state.report.scenarios.filter(scenarioMatches);
   const pages = state.report.files.filter(file => inProject(file) && textMatches(file.path) && (/\.(vue|jsx|tsx|html)$/i.test(file.path) || (index.fileNodes.get(file.id) || []).some(node => ['page', 'component', 'route'].includes(node.kind))));
   return el('aside', { class: 'sidebar', 'aria-label': '工程和场景导航' }, el('div', { class: 'brand' }, el('div', { class: 'brand-icon', 'aria-hidden': 'true' }, '⌘'), el('div', {}, el('div', { class: 'brand-name' }, '源图'), el('div', { class: 'brand-sub' }, 'CODECARTIA'))),
-    el('div', { class: 'sidebar-body' }, el('label', { class: 'field-label', for: 'project-filter' }, '工作空间 / WORKSPACE'), projects,
+    el('div', { class: 'sidebar-body' }, el('label', { class: 'field-label', for: 'project-filter' }, '工作空间 / WORKSPACE'), projects, kinds,
       el('input', { class: 'search', id: 'navigation-search', type: 'search', value: state.query, placeholder: '搜索页面、场景或步骤…', 'aria-label': '搜索页面场景和步骤', oninput: event => { state.query = event.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(render, 180); } }),
       el('div', { class: 'side-heading' }, '业务场景', el('span', {}, scenarios.length)),
       el('div', { class: 'side-list' }, scenarios.slice(0, limit('sidebar', 35)).map(scenario => button([el('span', { class: 'item-icon' }, '◇'), el('span', { class: 'item-title' }, scenario.title)], () => selectStep(scenario.id, '', 'scenarios'), `side-item ${state.scenario === scenario.id ? 'active' : ''}`, { title: `${projectName(scenario.projectId)} · ${fileName(scenario.fileId)}` })), !scenarios.length && el('div', { class: 'side-empty' }, '没有匹配场景。可调整筛选，或查看技术事实。'), scenarios.length > limit('sidebar', 35) && more('sidebar', scenarios.length, 35, '个场景')),
@@ -187,7 +194,8 @@ function render() {
 }
 function scenarioCard(scenario) {
   const nodeIds = new Set(scenario.steps.flatMap(step => step.nodeIds));
-  const edgeCount = state.report.edges.filter(edge => nodeIds.has(edge.from) && nodeIds.has(edge.to)).length;
+  const contexts = new Set(scenario.steps.map(step => step.id));
+  const edgeCount = state.report.edges.filter(edge => nodeIds.has(edge.from) && nodeIds.has(edge.to) && (!edge.contextId || contexts.has(edge.contextId))).length;
   return button([el('div', { class: 'card-top' }, el('div', { class: 'card-mark' }, '◇'), el('div', {}, el('div', { class: 'card-title' }, scenario.title), el('div', { class: 'card-meta' }, `${projectName(scenario.projectId)} · ${fileName(scenario.fileId)}`))),
     el('div', { class: 'flow-mini' }, scenario.steps.slice(0, 3).flatMap((step, i) => [i > 0 && el('span', { class: 'arrow' }, '→'), el('span', { title: step.label }, step.label)]), scenario.steps.length > 3 && el('span', {}, `+${scenario.steps.length - 3}`)),
     el('div', { class: 'card-bottom' }, badge(`${scenario.steps.length} 个步骤`), badge(`${nodeIds.size} 个事实`), badge(`${edgeCount} 条内部关系`), el('span', { class: 'muted', style: 'margin-left:auto;font-size:11px' }, '阅读场景 ↗'))], () => selectStep(scenario.id, '', 'scenarios'), `scenario-card ${state.scenario === scenario.id ? 'selected' : ''}`);
@@ -201,7 +209,19 @@ function businessOverview() {
     el('div', { class: 'statistics' }, [[scenarios.length, '已识别业务场景'], [nodes.length, '已捕获代码事实'], [edges.length, '当前工程内关系']].map(([count, label]) => el('div', { class: 'stat' }, el('strong', {}, count.toLocaleString()), el('span', {}, label)))),
     section('业务场景地图', '由静态入口与可达关系归纳'),
     scenarios.length ? el('div', {}, el('div', { class: 'cards overview-cards' }, scenarios.slice(0, limit('overview', 12)).map(scenarioCard)), more('overview', scenarios.length, 12, '个场景')) : empty('当前筛选下没有业务场景', '可以调整工程或搜索条件，或进入技术总览查看已经提取的代码事实。'),
-    section('跨场景关联', '共同实现依据'), sharedSteps(scenarios));
+    section('业务集成', '请求、异步注册与状态条件分别展示'), integrationView(scenarios));
+}
+function jumpScenario(id) {
+  const scene = index.scenarios.get(id); if (!scene) return;
+  state.project = ''; state.entryKind = ''; selectStep(id, '', 'scenarios');
+}
+function integrationView(scenarios) {
+  const allowed = new Set(scenarios.map(scene => scene.id));
+  const relations = (state.report.integrations || []).filter(edge => allowed.has(edge.from) || allowed.has(edge.to));
+  const ordered = [...relations].sort((a, b) => Number(b.kind === 'state-condition') - Number(a.kind === 'state-condition'));
+  const resources = (state.report.resources || []).filter(resource => [...resource.readers, ...resource.writers].some(item => allowed.has(item.scenarioId)));
+  return el('div', {}, ordered.length ? el('div', {}, ordered.slice(0, limit('integrations', 12)).map(edge => el('div', { class: 'relation' }, button(index.scenarios.get(edge.from)?.title || edge.from, () => jumpScenario(edge.from), 'relation-node'), el('div', { class: 'relation-kind' }, edge.kind === 'state-condition' ? '条件衔接' : edge.kind === 'registers' ? '等待触发' : '接口请求'), button(index.scenarios.get(edge.to)?.title || edge.to, () => jumpScenario(edge.to), 'relation-node'), el('div', { class: 'relation-meta' }, edge.label, edge.caveat && el('p', {}, edge.caveat), nodeLinks(edge.nodeIds || [], `integration-${edge.from}-${edge.to}`, 3)))), more('integrations', ordered.length, 12, '项关联')) : empty('此范围暂无明确的跨入口衔接', '可以展开对象读写或切换到技术总览继续核对。'),
+    el('details', { class: 'diagnostics', 'data-disclosure': 'resource-integration' }, el('summary', {}, `业务对象与结果去向 · ${resources.length} 类资源`), el('p', { class: 'section-note' }, '同类对象的读写关联。每项都可展开到操作依据；共享资源不表示执行先后。'), resources.slice(0, limit('resources', 15)).map(resource => el('div', { class: 'module-card' }, el('div', { class: 'module-title' }, resource.resource), el('div', { class: 'module-members' }, ['writers', 'readers'].map(kind => el('div', {}, el('h3', {}, kind === 'writers' ? '产生或改变对象' : '读取或消费对象'), resource[kind].slice(0, 10).map(item => button(index.scenarios.get(item.scenarioId)?.title || item.scenarioId, () => jumpScenario(item.scenarioId), 'reverse-link')), resource[kind].length > 10 && el('p', {}, `还有 ${resource[kind].length - 10} 项，详见报告 JSON。`)))))), more('resources', resources.length, 15, '类资源')));
 }
 function sharedSteps(scenarios) {
   const allowed = new Set(scenarios.map(scenario => scenario.id)); const shared = [];
@@ -215,13 +235,13 @@ function sharedSteps(scenarios) {
 function scenarioView() {
   const scenario = currentScenario();
   if (!scenario) return el('div', {}, title('业务场景', '从左侧选择静态分析发现的业务入口。'), empty('暂无可阅读场景', '技术总览仍可用于查看文件、事实与关系。'));
-  return el('div', {}, el('div', { class: 'breadcrumb' }, `${projectName(scenario.projectId)} / ${fileName(scenario.fileId)}`), title(scenario.title, '按静态提取顺序阅读场景；步骤顺序和候选连接不表示运行时必然顺序。'),
+  return el('div', {}, el('div', { class: 'breadcrumb' }, `${projectName(scenario.projectId)} / ${fileName(scenario.fileId)}`), title(scenario.title, '从页面操作读到结果。选择、保存与取消各有独立触发，编号用于阅读；具体条件可进入代码视图核对。'),
     el('div', { class: 'inline-actions' }, badge(`${scenario.steps.length} 个步骤`, 'green'), badge(`${scenario.entryIds.length} 个入口`), button('查看同一场景代码 →', () => { state.view = 'code'; render(); }, 'button text')),
     section('场景步骤', '点击步骤，查看右侧代码证据'),
     el('div', { class: 'steps' }, scenario.steps.slice(0, limit('steps', 40)).map((step, position) => {
       const selected = state.step === step.id;
-      return el('article', { class: `step ${selected ? 'selected' : ''}` }, el('span', { class: 'step-number' }, position + 1), button([el('div', { class: 'step-title' }, step.label), el('p', { class: 'step-description' }, step.description), el('div', { class: 'step-tags' }, badge(step.trigger || '静态步骤'), badge(`${step.nodeIds.length} 个代码事实`), step.conditions.length > 0 && badge(`${step.conditions.length} 项条件`, 'warning'))], () => selectStep(scenario.id, step.id), 'step-button', { 'aria-expanded': selected }), selected && el('div', { class: 'step-content' }, step.conditions.length > 0 && el('div', { class: 'condition-list' }, step.conditions.map(condition => el('div', {}, condition))), nodeLinks(step.nodeIds, 'step-nodes', 12)));
-    })), more('steps', scenario.steps.length, 40, '个步骤'));
+      return el('article', { class: `step ${selected ? 'selected' : ''}` }, el('span', { class: 'step-number' }, position + 1), button([el('div', { class: 'step-title' }, step.label), el('p', { class: 'step-description' }, step.description), el('div', { class: 'step-tags' }, badge(step.trigger || '静态步骤'), badge(`${step.nodeIds.length} 个代码事实`), step.truncated && badge('部分展开', 'warning'))], () => selectStep(scenario.id, step.id), 'step-button', { 'aria-expanded': selected }), selected && el('div', { class: 'step-content' }, (step.notes || []).map(note => el('p', { class: 'section-note' }, note)), button('展开这一步的代码实现 →', () => { state.view = 'code'; render(); }, 'button primary'), step.after?.length > 0 && el('p', { class: 'section-note' }, `进入条件：已完成「${step.after.map(id => scenario.steps.find(s => s.id === id)?.label || id).join('、')}」；后续动作由对应触发发起。`)));
+    })), more('steps', scenario.steps.length, 40, '个步骤'), section('后续与集成', '查看当前场景参与的请求及条件衔接'), integrationView([scenario]));
 }
 function nodeLinks(nodeIds, key, count = 20) {
   const nodes = nodeIds.map(id => index.nodes.get(id)).filter(Boolean);
@@ -244,14 +264,14 @@ function filteredEdges() {
   return state.report.edges.filter(edge => {
     const from = index.nodes.get(edge.from); const to = index.nodes.get(edge.to);
     if (!from || !to || (state.project && from.projectId !== state.project && to.projectId !== state.project)) return false;
-    if (state.edgeKind && edge.kind !== state.edgeKind) return false;
+    if (state.edgeKind === 'integration' ? edge.kind === 'contains' || from.fileId === to.fileId : state.edgeKind && edge.kind !== state.edgeKind) return false;
     if (state.module && moduleKey(from) !== state.module && moduleKey(to) !== state.module) return false;
     return !query || `${from.label} ${to.label} ${fileName(from.fileId)} ${fileName(to.fileId)} ${edge.label}`.toLocaleLowerCase().includes(query);
   });
 }
 function technicalView() {
   const kinds = [...new Set(state.report.edges.map(edge => edge.kind))].sort();
-  const selector = el('select', { 'aria-label': '关系类型筛选', onchange: event => { state.edgeKind = event.target.value; render(); } }, el('option', { value: '' }, '所有关系类型'), kinds.map(kind => el('option', { value: kind }, kindName(kind)))); selector.value = state.edgeKind;
+  const selector = el('select', { 'aria-label': '关系类型筛选', onchange: event => { state.edgeKind = event.target.value; render(); } }, el('option', { value: 'integration' }, '跨文件与工程集成'), el('option', { value: '' }, '所有关系类型'), kinds.map(kind => el('option', { value: kind }, kindName(kind)))); selector.value = state.edgeKind;
   const edges = filteredEdges();
   const groups = new Map();
   for (const edge of edges) {
@@ -263,10 +283,10 @@ function technicalView() {
   const modules = [...index.modules].filter(([, nodes]) => nodes.some(inProject));
   const container = el('div', {}, title('实现结构与连接', '按工程和源码目录聚合事实与连接；展开模块查看成员，沿已识别关系进入具体实现。'), sourceSearch(),
     el('div', { class: 'graph-controls' }, selector, el('input', { id: 'technical-query', value: state.technicalQuery, placeholder: '筛选关系两端或文件…', 'aria-label': '筛选技术关系', oninput: event => { state.technicalQuery = event.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(render, 180); } }), state.module && button('清除模块筛选', () => { state.module = ''; render(); }, 'button')));
-  if (state.module) container.append(el('p', { class: 'section-note' }, `当前模块：${moduleLabel(state.module)}`));
-  container.append(section('模块连接', `${groups.size} 组 · ${edges.length} 条原始关系`), groups.size ? el('div', {}, [...groups.values()].slice(0, limit('module-edges', 20)).map(group => el('div', { class: 'relation' }, button(moduleLabel(group.from), () => { state.module = group.from; render(); }, 'relation-node'), el('div', { class: 'relation-kind' }, kindName(group.kind)), button(moduleLabel(group.to), () => { state.module = group.to; render(); }, 'relation-node'), el('div', { class: 'relation-meta' }, `${group.edges.length} 条成员关系 · ${group.edges.filter(edge => edge.resolution === 'candidate').length} 条候选`, el('details', { 'data-disclosure': `group-${group.from}-${group.kind}-${group.to}` }, el('summary', { style: 'cursor:pointer;margin-top:7px' }, '展开原始连接'), group.edges.slice(0, limit(`group-${group.from}-${group.kind}-${group.to}`, 12)).map(edgeRow), more(`group-${group.from}-${group.kind}-${group.to}`, group.edges.length, 12, '条关系'))))), more('module-edges', groups.size, 20, '组关系')) : empty('没有匹配关系', '请调整工程、模块或关系类型筛选。无连线的代码事实仍显示在模块成员中。'));
+  if (state.module) append(container, el('p', { class: 'section-note' }, `当前模块：${moduleLabel(state.module)}`));
+  append(container, section('模块连接', `${groups.size} 组 · ${edges.length} 条原始关系`), groups.size ? el('div', {}, [...groups.values()].slice(0, limit('module-edges', 20)).map(group => el('div', { class: 'relation' }, button(moduleLabel(group.from), () => { state.module = group.from; render(); }, 'relation-node'), el('div', { class: 'relation-kind' }, kindName(group.kind)), button(moduleLabel(group.to), () => { state.module = group.to; render(); }, 'relation-node'), el('div', { class: 'relation-meta' }, `${group.edges.length} 条成员关系 · ${group.edges.filter(edge => edge.resolution === 'candidate').length} 条候选`, el('details', { 'data-disclosure': `group-${group.from}-${group.kind}-${group.to}` }, el('summary', { style: 'cursor:pointer;margin-top:7px' }, '展开原始连接'), group.edges.slice(0, limit(`group-${group.from}-${group.kind}-${group.to}`, 12)).map(edgeRow), more(`group-${group.from}-${group.kind}-${group.to}`, group.edges.length, 12, '条关系'))))), more('module-edges', groups.size, 20, '组关系')) : empty('没有匹配关系', '请调整工程、模块或关系类型筛选。无连线的代码事实仍显示在模块成员中。'));
   const visibleModules = modules.filter(([key]) => !state.module || key === state.module);
-  container.append(section('模块与成员', `${visibleModules.length} 个目录模块`), visibleModules.slice(0, limit('modules', 20)).map(([key, nodes]) => el('details', { class: 'module-card', open: key === state.module, 'data-disclosure': `module-${key}` }, el('summary', { class: 'module-title' }, moduleLabel(key), badge(`${nodes.length} 个事实`)), el('div', { class: 'module-summary' }, `${new Set(nodes.map(node => node.fileId)).size} 个文件 · ${[...new Set(nodes.map(node => kindName(node.kind)))].join(' / ')}`), el('div', { class: 'module-members' }, button('筛选此模块连接', () => { state.module = key; render(); }, 'button text'), nodeLinks(nodes.map(node => node.id), `members-${key}`, 30)))), more('modules', visibleModules.length, 20, '个模块'));
+  append(container, section('模块与成员', `${visibleModules.length} 个目录模块`), visibleModules.slice(0, limit('modules', 20)).map(([key, nodes]) => el('details', { class: 'module-card', open: key === state.module, 'data-disclosure': `module-${key}` }, el('summary', { class: 'module-title' }, moduleLabel(key), badge(`${nodes.length} 个事实`)), el('div', { class: 'module-summary' }, `${new Set(nodes.map(node => node.fileId)).size} 个文件 · ${[...new Set(nodes.map(node => kindName(node.kind)))].join(' / ')}`), el('div', { class: 'module-members' }, button('筛选此模块连接', () => { state.module = key; render(); }, 'button text'), nodeLinks(nodes.map(node => node.id), `members-${key}`, 30)))), more('modules', visibleModules.length, 20, '个模块'));
   return container;
 }
 function edgeRow(edge) {
@@ -276,14 +296,29 @@ function edgeRow(edge) {
 function codeView() {
   const scenario = currentScenario(); const step = currentStep(); const node = currentNode();
   const container = el('div', {}, title('场景与代码，一起阅读', '保留同一场景和步骤，查看实现事实与直接调用。点击源码行号，可反查全部匹配步骤。'));
-  if (scenario) container.append(el('div', { class: 'breadcrumb' }, `${scenario.title} / ${step?.label || '场景入口'}`), el('div', { class: 'graph-controls' }, (() => { const select = el('select', { 'aria-label': '切换场景步骤', onchange: event => selectStep(scenario.id, event.target.value, 'code') }, scenario.steps.map((item, i) => el('option', { value: item.id }, `${i + 1}. ${item.label}`))); select.value = state.step; return select; })(), button('返回业务步骤 →', () => { state.view = 'scenarios'; render(); }, 'button text')), step && el('p', { class: 'section-note' }, step.description), step?.conditions.length > 0 && el('div', { class: 'condition-list' }, step.conditions.map(condition => el('div', {}, condition))), step && nodeLinks(step.nodeIds, 'code-step-nodes', 20));
-  else container.append(empty('暂无场景上下文', '可以从技术总览选择代码事实，仍可查看直接连接和捕获源码。'));
-  container.append(section('直接连接', '关系方向来自静态提取，不表示执行轨迹'));
+  if (scenario) append(container, el('div', { class: 'breadcrumb' }, `${scenario.title} / ${step?.label || '场景入口'}`), el('div', { class: 'graph-controls' }, (() => { const select = el('select', { 'aria-label': '切换场景步骤', onchange: event => selectStep(scenario.id, event.target.value, 'code') }, scenario.steps.map((item, i) => el('option', { value: item.id }, `${i + 1}. ${item.label}`))); select.value = state.step; return select; })(), button('返回业务步骤 →', () => { state.view = 'scenarios'; render(); }, 'button text')), step && el('p', { class: 'section-note' }, step.description), step?.conditions.length > 0 && el('div', { class: 'condition-list' }, step.conditions.map(condition => el('div', {}, condition))), step && el('details', { class: 'diagnostics' }, el('summary', {}, '此步骤的全部源码事实'), nodeLinks(step.nodeIds, 'code-step-nodes', 20)));
+  else append(container, empty('暂无场景上下文', '可以从技术总览选择代码事实，仍可查看直接连接和捕获源码。'));
+  if (step?.trace?.length) append(container, traceView(step));
+  append(container, section('直接连接', '按当前步骤过滤上下文调用；静态声明关系保留'));
   if (node) {
-    const outgoing = index.outgoing.get(node.id) || []; const incoming = index.incoming.get(node.id) || [];
-    container.append(el('div', { class: 'call-tree' }, el('div', { class: 'tree-origin' }, badge(kindName(node.kind), 'green'), ' ', node.label), el('div', { class: 'tree-branch' }, outgoing.slice(0, limit('outgoing', 20)).map(edge => el('div', { class: 'tree-leaf' }, badge(kindName(edge.kind), edge.resolution === 'candidate' ? 'warning' : ''), el('span', { class: 'arrow' }, '→'), button(index.nodes.get(edge.to)?.label || edge.to, () => selectNode(edge.to)), edge.resolution === 'candidate' && el('small', { class: 'muted' }, '候选'))), !outgoing.length && el('p', { class: 'section-note' }, '未提取到此事实的下游连接。'), more('outgoing', outgoing.length, 20, '条下游关系'))), section('上游来源', `${incoming.length} 条直接连接`), incoming.slice(0, limit('incoming', 15)).map(edgeRow), more('incoming', incoming.length, 15, '条上游关系'));
-  } else container.append(empty('选择一个代码事实', '从步骤事实列表或技术总览选择，可查看其直接连接。'));
-  container.append(section('在快照源码中搜索'), sourceSearch()); return container;
+    const applicable = edge => !edge.contextId || edge.contextId === step?.id;
+    const outgoing = (index.outgoing.get(node.id) || []).filter(applicable); const incoming = (index.incoming.get(node.id) || []).filter(applicable);
+    append(container, el('div', { class: 'call-tree' }, el('div', { class: 'tree-origin' }, badge(kindName(node.kind), 'green'), ' ', node.label), el('div', { class: 'tree-branch' }, outgoing.slice(0, limit('outgoing', 20)).map(edge => el('div', { class: 'tree-leaf' }, badge(kindName(edge.kind), edge.resolution === 'candidate' ? 'warning' : ''), el('span', { class: 'arrow' }, '→'), button(index.nodes.get(edge.to)?.label || edge.to, () => selectNode(edge.to)), edge.resolution === 'candidate' && el('small', { class: 'muted' }, '候选'))), !outgoing.length && el('p', { class: 'section-note' }, '未提取到此事实的下游连接。'), more('outgoing', outgoing.length, 20, '条下游关系'))), section('上游来源', `${incoming.length} 条直接连接`), incoming.slice(0, limit('incoming', 15)).map(edgeRow), more('incoming', incoming.length, 15, '条上游关系'));
+  } else append(container, empty('选择一个代码事实', '从步骤事实列表或技术总览选择，可查看其直接连接。'));
+  append(container, section('在快照源码中搜索'), sourceSearch()); return container;
+}
+function traceView(step) {
+  const key = `trace-${step.id}`;
+  const expanded = state.limits[`${key}-all`] === 1;
+  const items = expanded ? step.trace : step.trace.filter(item => {
+    const node = index.nodes.get(item.nodeId);
+    return node && (['ui-event', 'lifecycle', 'http-request', 'route', 'storage', 'response', 'render-binding', 'form-field', 'trigger', 'event-listener', 'error'].includes(node.kind) || (node.kind === 'function' && item.depth <= 5) || (node.kind === 'assignment' && !node.meta?.declaration && /\.(vue|tsx?)$/.test(fileName(node.fileId))));
+  });
+  return el('div', {}, section('这一步的实现过程', '按调用上下文展开；异步、条件与异常保留标记'), button(expanded ? '收起内部细节' : `展开全部 ${step.trace.length} 项实现记录`, () => { state.limits[`${key}-all`] = expanded ? 0 : 1; render(); }, 'button'), (step.notes || []).map(note => el('div', { class: 'notice-box' }, note)), step.truncated && el('div', { class: 'notice-box' }, '本步骤触及展开预算，以下为部分链路；未展开处不能视为没有后续。'),
+    el('div', { class: 'implementation-trace' }, items.slice(0, limit(key, 45)).map((item, position) => {
+      const node = index.nodes.get(item.nodeId); if (!node) return null;
+      return el('article', { class: `trace-item ${state.node === node.id ? 'selected' : ''}`, style: `--trace-depth:${Math.min(item.depth, 5)}` }, el('div', { class: 'trace-heading' }, el('span', { class: 'trace-index' }, position + 1), badge(kindName(node.kind), ['http-request', 'storage', 'render-binding'].includes(node.kind) ? 'green' : ''), button(node.label, () => selectNode(node.id), 'trace-node')), el('div', { class: 'trace-location' }, `${projectName(node.projectId)} · ${fileName(node.fileId)}:${node.line}`), item.binding && el('div', { class: 'trace-binding' }, item.binding), item.conditions?.length > 0 && el('details', {}, el('summary', {}, `${item.conditions.length} 项成立条件`), el('div', { class: 'condition-list' }, item.conditions.map(condition => el('div', {}, condition)))));
+    })), more(key, items.length, 45, expanded ? '项实现记录' : '项主要实现记录'));
 }
 function reverseMatches(fileId, line, nodeId) {
   const matches = new Map();
@@ -295,25 +330,26 @@ function reverseLink(match) { return button([match.step.label, el('small', {}, `
 function evidencePanel() {
   const node = currentNode(); const file = index.files.get(state.file); const step = currentStep();
   const panel = el('aside', { class: 'evidence', 'aria-label': '代码证据与反查' }, el('div', { class: 'panel-eyebrow' }, el('span', { class: 'eyebrow' }, 'SOURCE EVIDENCE'), badge('捕获源码', 'green')), el('h2', { class: 'panel-title' }, node?.label || (file ? `${file.path}:${state.line}` : '代码证据')), el('p', { class: 'panel-subtitle' }, node ? `${kindName(node.kind)} · ${projectName(node.projectId)}` : '选择业务步骤或代码事实，查看原始来源。'));
-  if (!file) { panel.append(empty('尚未选择来源', '选中场景或技术事实后，证据将显示在这里。')); return panel; }
-  panel.append(el('div', { class: 'detail-row' }, el('span', {}, '来源'), el('span', {}, file.path)), el('div', { class: 'detail-row' }, el('span', {}, '定位'), el('span', {}, `L${state.line}${state.endLine !== state.line ? `–${state.endLine}` : ''}`)),
+  if (!file) { append(panel, empty('尚未选择来源', '选中场景或技术事实后，证据将显示在这里。')); return panel; }
+  append(panel, el('div', { class: 'detail-row' }, el('span', {}, '来源'), el('span', {}, file.path)), el('div', { class: 'detail-row' }, el('span', {}, '定位'), el('span', {}, `L${state.line}${state.endLine !== state.line ? `–${state.endLine}` : ''}`)),
     el('div', { class: 'inline-actions' }, button('复制证据定位', async () => {
       const locator = `${projectName(file.projectId)}/${file.path}:${state.line}-${state.endLine}\nsnapshotId=${state.report.snapshotId}\nfileHash=${file.hash}${node ? `\nnodeId=${node.id}` : ''}`;
       try { await navigator.clipboard.writeText(locator); notify('已复制文件、行号、快照与文件哈希'); } catch { notify('浏览器无法写入剪贴板，请从来源与定位信息复制。'); }
     }), node && button('查看代码连接', () => { state.view = 'code'; render(); }, 'button text')));
   const lines = linesFor(file); const windowStart = state.sourceWindow ?? Math.max(0, state.line - 7); const windowEnd = Math.min(lines.length, windowStart + 100);
-  panel.append(el('div', { class: 'code-file' }, file.path), el('div', { class: 'source-code', role: 'region', 'aria-label': '带行号的捕获源码', tabindex: '0' }, lines.slice(windowStart, windowEnd).map((text, offset) => {
+  append(panel, el('div', { class: 'code-file' }, file.path), el('div', { class: 'source-code', role: 'region', 'aria-label': '带行号的捕获源码', tabindex: '0' }, lines.slice(windowStart, windowEnd).map((text, offset) => {
     const line = windowStart + offset + 1;
     return el('div', { class: `code-line ${line >= state.line && line <= state.endLine ? 'selected' : ''}` }, button(line, () => { state.line = line; state.endLine = line; state.node = ''; state.sourceWindow = windowStart; render(); }, 'line-number', { title: `反查第 ${line} 行关联的全部步骤`, 'aria-label': `反查第 ${line} 行` }), el('span', { class: 'line-text', title: text.length > 1000 ? '此行较长，仅展示前 1000 字符；导出 JSON 可取得完整文本。' : null }, text.slice(0, 1000)));
   })), el('div', { class: 'source-pager' }, windowStart > 0 && button('← 前 100 行', () => { state.sourceWindow = Math.max(0, windowStart - 100); render(); }), windowEnd < lines.length && button('后 100 行 →', () => { state.sourceWindow = windowEnd; render(); }), button('回到定位行', () => { state.sourceWindow = null; render(); }, 'button text')),
     el('p', { class: 'code-notice' }, `显示 L${windowStart + 1}–${windowEnd} / ${lines.length} 行；单行最多展示 1000 字符。点击行号反查场景。`));
-  if (node?.detail) panel.append(el('div', { class: 'panel-section' }, el('h3', {}, '提取说明'), el('div', { class: 'detail-copy' }, node.detail)));
-  const conditions = [...new Set([...(node?.conditions || []), ...(step?.nodeIds.includes(node?.id) ? step.conditions : [])])];
-  panel.append(el('div', { class: 'panel-section' }, el('h3', {}, '条件与解释边界'), conditions.length ? el('div', { class: 'condition-list' }, conditions.map(condition => el('div', {}, condition))) : el('div', { class: 'detail-copy' }, '此定位未提取到显式条件；不据此推断允许访问、授权通过或必然执行。')));
+  if (node?.detail) append(panel, el('div', { class: 'panel-section' }, el('h3', {}, '提取说明'), el('div', { class: 'detail-copy' }, node.detail)));
+  const pathConditions = [...new Set((step?.trace || []).filter(item => item.nodeId === node?.id).map(item => item.conditions.join('；')).filter(Boolean))];
+  const conditions = [...new Set([...(node?.conditions || []), ...(step?.nodeIds.includes(node?.id) ? step.conditions : []), ...pathConditions.map((value, i) => `当前步骤路径 ${i + 1}（各组分别成立）：${value}`)])];
+  append(panel, el('div', { class: 'panel-section' }, el('h3', {}, '条件与解释边界'), conditions.length ? el('div', { class: 'condition-list' }, conditions.map(condition => el('div', {}, condition))) : el('div', { class: 'detail-copy' }, '此定位未提取到显式条件；不据此推断允许访问、授权通过或必然执行。')));
   const unresolved = state.report.diagnostics.filter(item => item.fileId === file.id && (!item.line || (item.line >= state.line && item.line <= state.endLine)));
-  if (unresolved.length) panel.append(el('details', { class: 'diagnostics', open: true }, el('summary', {}, `此处诊断 / 未解析 · ${unresolved.length}`), el('ul', {}, unresolved.slice(0, limit('local-diagnostics', 15)).map(item => el('li', {}, `${item.code} · ${item.message}`))), more('local-diagnostics', unresolved.length, 15, '条诊断')));
+  if (unresolved.length) append(panel, el('details', { class: 'diagnostics', open: true }, el('summary', {}, `此处诊断 / 未解析 · ${unresolved.length}`), el('ul', {}, unresolved.slice(0, limit('local-diagnostics', 15)).map(item => el('li', {}, `${item.code} · ${item.message}`))), more('local-diagnostics', unresolved.length, 15, '条诊断')));
   const matches = reverseMatches(file.id, state.line, node?.id);
-  panel.append(el('div', { class: 'panel-section' }, el('h3', {}, `反查场景步骤 · ${matches.length} 项匹配`), el('p', { class: 'code-notice' }, node ? '按当前事实精确反查。点击行号可按覆盖该行的全部事实反查。' : '按覆盖所选行的已提取事实反查；列表保留所有匹配步骤。'), matches.slice(0, limit('reverse', 20)).map(reverseLink), !matches.length && el('div', { class: 'detail-copy' }, '当前事实或行号没有已识别的步骤关联。'), more('reverse', matches.length, 20, '项匹配')),
+  append(panel, el('div', { class: 'panel-section' }, el('h3', {}, `反查场景步骤 · ${matches.length} 项匹配`), el('p', { class: 'code-notice' }, node ? '按当前事实精确反查。点击行号可按覆盖该行的全部事实反查。' : '按覆盖所选行的已提取事实反查；列表保留所有匹配步骤。'), matches.slice(0, limit('reverse', 20)).map(reverseLink), !matches.length && el('div', { class: 'detail-copy' }, '当前事实或行号没有已识别的步骤关联。'), more('reverse', matches.length, 20, '项匹配')),
     el('div', { class: 'panel-section' }, el('h3', {}, '快照与来源'), el('div', { class: 'detail-copy snapshot' }, state.report.snapshotId), el('div', { class: 'detail-copy snapshot' }, `SHA: ${file.hash}`), el('p', { class: 'code-notice' }, '代码来自这一快照的捕获文本。切换快照时，事实、关系与源码一并更新。')));
   return panel;
 }

@@ -1,48 +1,38 @@
 # CodeCartia（源图）
 
-目标是通过 CLI＋本地 Web，提供跨语言代码理解与架构探索；
-以业务场景和逻辑为主线，将角色授权绑定到具体步骤、动作和对象。
+通过 CLI＋本地 Web 提供跨语言代码理解与架构探索，业务场景与代码实现可以双向定位。
 
 ## 当前状态
 
-M1-01 文档已完成；M1-02/03 当前为 0.2-draft，补入精确事实引用与最后请求发布世代。M1-04/06/07/08/10 已有局部实验及评估入口，实际结果见复审修复记录，M1 基线尚未冻结。
-2026-11-12 已增加双语静态工程加载/事实映射、独立评估、platform-server 只读抽查及受控 worker/SQLite 恢复实验；仅覆盖声明子集，见 G1 首批验证记录。
-已有设计图解、模拟体验原型与可运行采购示例；产品分析器、CLI 和 Web 尚未实现，M1 分析验收未完成。
-业务与技术双线分析已有四份 0.2-draft 详细设计；11 项复审问题已作设计修订，新增反例待执行，尚未实施或冻结，M1/G1 状态不变。
+- 已有独立开发预览：Vue/JS/TS/Express 有限分析、CLI、本地服务、业务/技术两类总览与场景详情。
+- 指定机器狗任务链已通过独立检查；完整分析器、worker、增量/历史、跨语言深度和产品验收尚未完成。
+- M1-01 文档完成；M1-02/03 与双线详细设计仍为草案。M1 基线未冻结、G1 未通过；开发预览不替代原阶段门槛。
+- 历史局部语义、双语加载/映射、受控 worker/SQLite、采购示例及模拟 HTML 原型保留各自验证范围。
 
 ## 关键目录
 
-- docs/：设计、审查、推进方案及验收样例。
-- docs/design/：双线分析总体、事实算法、查询交互及验证工作包的详细设计草案。
-- docs/contracts/：统一图/证据、调用/HTTP、资源/快照/规则、业务步骤授权及 worker 协议/实验规格草案。
-- docs/diagrams/：离线 HTML 图解、SVG 与可编辑图源。
-- docs/prototype/：业务闭环与代码实现双向映射的模拟体验原型、生成器及验证脚本。
-- examples/purchase-demo/：真实合成源码、功能测试与证据索引。
-- examples/prototypes/：局部语义/业务实验、工程加载与独立评估、契约参考模型、worker 进程/持久化实验；范围与命令见各 README，不计为产品验收。
-- docs/progress/：任务状态与复核记录。
+- apps/：cli 命令、本地 server、四视图 web 阅读器。
+- packages/：analyzer 有限静态提取与上下文展开、model 独立开发预览交换格式；先读 packages/analyzer/README.md。
+- tests/、scripts/：独立输入/服务测试、语法检查、真实工程指定断言；捕获源码报告与配置放在被忽略的 .codecartia/。
+- docs/：设计/契约/验收与推进；design/ 为双线详细设计，progress/ 为实测与复核，diagrams/ 为图解，prototype/ 为模拟体验。
+- examples/：purchase-demo 可运行采购示例、prototypes 局部实验；先读对应 README，不外推为产品验收。
 
 ## 工程边界
 
-- 样例仅用于说明与验证能力；实际设计与开发保持跨项目通用性，不将样例的业务名词、流程、角色、权限或数值规则固化为核心模型、分析逻辑、产品界面或默认行为的假设。具体项目语义来自被分析工程的源码、元数据或显式配置。
-- 规划能力不能描述为已实现或已通过验收。
-- 初版只验证 JS/TS 与 Python，范围内仍须分别通过深度分析验收；Java、C#、C、C++ 整体延后，不阻塞初版。范围及依据见设计方案 §5 与 D13。
-- 核心验收采用自动静态分析，AI 辅助与人工调整单独报告。
+- 保持跨项目通用，不将采购、机器狗或其他样例的名称、流程、角色、权限及数值固化为核心规则；项目语义来自源码、元数据或显式配置。
+- 规划、局部实现与通过验收分别表达。初版只验证 JS/TS 与 Python；Java、C#、C、C++ 按 D13 延后。
+- 核心验收采用自动静态分析，AI/人工/运行观察单独报告；静态关系不证明用户实际操作或设备已完成动作。
 
-## 已验证命令
+## 已验证命令（仓库根目录）
 
-- 仓库根目录：`node docs/prototype/build.mjs` 生成原型；`node docs/prototype/verify.mjs` 验证业务结果与交互。
-- `examples/purchase-demo/`：`pnpm test` 验证示例功能；以上均不作为产品分析验收。
-- `examples/prototypes/project-loading/`：`python -B verify.py` 核验完整工程输入与独立预期；`examples/prototypes/worker-runtime/`：`python -B verify.py` 核验受控进程及 SQLite 恢复；均为 G1 局部实验。
+- `pnpm analyze --project <目录>`；跨工程显式使用 `--connect 前端名=后端名 --api-prefix /api`。`pnpm start` 重用配置，监听 127.0.0.1。完整参数见 README。
+- `pnpm test`、`pnpm check`；已有指定真实报告后 `pnpm verify:robot-dog` 检查任务切片和源码新鲜度。
+- `node docs/prototype/build.mjs`、`node docs/prototype/verify.mjs` 仅验证模拟原型；其他示例/实验命令见各目录 README。
 
 ## 阅读入口
 
-- [README.md](README.md)：项目介绍与推荐阅读顺序。
-- [docs/README.md](docs/README.md)：完整阅读路线及文档名称与实际路径对照。
-- [业务与技术双线分析实现方案](docs/CodeCartia-业务与技术双线分析实现方案.md)：功能方案；[详细设计](docs/design/README.md)、[复审问题与修订](docs/progress/双线分析-详细设计复审问题清单.md)及[历史审查](docs/progress/双线分析-方案审查与详细设计记录.md)区分设计修订和待实测项。
-- [docs/diagrams/index.html](docs/diagrams/index.html)：图解成品入口，从总览进入步骤与依据。
-- [docs/prototype/index.html](docs/prototype/index.html)：产品体验入口，结果为模拟数据。
-- [docs/progress/M1-任务清单.md](docs/progress/M1-任务清单.md)：实际进度与任务依赖。
-- [docs/progress/G1-工程加载与进程恢复验证.md](docs/progress/G1-工程加载与进程恢复验证.md)：本批执行证据、复核与 G1 剩余条件。
-- [docs/progress/M1-设计复审修复记录.md](docs/progress/M1-设计复审修复记录.md)：R11/R12、局部验证结果与尚未关闭的 G1 条件。
-- [docs/decisions/D13-初版语言验证范围.md](docs/decisions/D13-初版语言验证范围.md)：初版语言范围与后续验证条件。
-- 外部参考工程 SeeCode：`D:\ProjectCode\SeeCode`（本机路径），供后续设计与实现参考。
+- [README.md](README.md)、[docs/README.md](docs/README.md)：运行方法、当前状态、完整阅读路线。
+- [详细设计](docs/design/README.md)、[M1 任务](docs/progress/M1-任务清单.md)：完整目标与未完成门槛。
+- [开发预览验证](docs/progress/双线阅读-真实工程开发预览验证.md)：本批实际输入、测试与限制。
+- [G1 记录](docs/progress/G1-工程加载与进程恢复验证.md)、[D13](docs/decisions/D13-初版语言验证范围.md)：历史验证与初版语言边界。
+- 外部参考工程 SeeCode：`D:\ProjectCode\SeeCode`；真实机器狗工程仅作只读验证输入，路径与连接由工作区配置提供。
