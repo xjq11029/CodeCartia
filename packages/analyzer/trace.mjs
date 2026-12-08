@@ -1,4 +1,8 @@
 import ts from 'typescript';
+import { describeBusiness } from './business.mjs';
+import { httpOutcome } from './outcomes.mjs';
+import { CONTINUITY_BUDGET, interactionSequences, describeContinuity, availabilityStatus, describeAvailability, availabilityChanged } from './continuity.mjs';
+import { ResultProvenance, buildResultHandoffs } from './handoffs.mjs';
 
 // Bounded abstract interpretation of captured ASTs, never JS evaluation.
 // Values below are analysis values, not objects from the inspected application.
@@ -10,12 +14,20 @@ const undef = () => literal(undefined);
 const truth = value => value?.t === 'literal' ? Boolean(value.value) : ['object', 'array', 'function', 'ref', 'model', 'row', 'form', 'namespace'].includes(value?.t) ? true : undefined;
 const show = (value, depth = 0) => value?.t === 'literal' ? JSON.stringify(value.value) ?? 'undefined' : value?.t === 'unknown' ? value.text : value?.t === 'function' ? value.fact?.label || '回调' : value?.t === 'object' && depth < 1 ? `{ ${[...value.props].slice(0, 8).map(([key, item]) => `${key}: ${show(item, depth + 1)}`).join(', ')}${value.props.size > 8 ? ', …' : ''} }` : value?.t || '未知';
 const clean = value => value.replaceAll('?.', '.').replaceAll('!', '').replace(/\s+/g, '');
+class TraceThrow {
+  constructor(exits) { this.exits = exits; }
+}
 class Environment {
-  constructor(parent, record, instance) { this.parent = parent; this.record = record || parent?.record; this.instance = instance || parent?.instance; this.values = new Map(); }
-  get(name) { return this.values.has(name) ? this.values.get(name) : this.parent?.get(name) ?? unknown(name); }
-  set(name, value, declare = false) {
-    if (declare || this.values.has(name) || !this.parent) this.values.set(name, value);
-    else this.parent.set(name, value);
+  constructor(parent, record, instance) { this.parent = parent; this.record = record || parent?.record; this.instance = instance || parent?.instance; this.runtime = parent?.runtime; this.values = new Map(); }
+  get(name) {
+    if (!this.values.has(name)) return this.parent?.get(name) ?? unknown(name);
+    this.runtime?.read(this.values, name); return this.values.get(name);
+  }
+  set(name, value, declare = false, fact) {
+    if (declare || this.values.has(name) || !this.parent) {
+      if (fact) this.runtime?.markWrite(this.values, name, fact);
+      this.runtime ? this.runtime.write(this.values, name, value) : this.values.set(name, value);
+    } else this.parent.set(name, value, false, fact);
   }
 }
 
@@ -23,6 +35,8 @@ export class ReaderTrace {
   constructor(ctx) {
     this.ctx = ctx; this.modules = new Map(); this.instances = []; this.active = null; this.setupBudget = 0;
     this.valueIds = new WeakMap(); this.valueSequence = 0; this.readSet = null;
+    this.journal = null; this.frame = null; this.frameSequence = 0;
+    this.provenance = new ResultProvenance(this);
     if (!ctx.traceIndex) {
       const factByStart = new Map();
       for (const node of ctx.nodes) if (node.start !== undefined) {
@@ -39,12 +53,19 @@ export class ReaderTrace {
     return (this.factByStart.get(`${env.record.file.id}:${node.getStart(env.record.ast)}`) || []).find(n => !kind || n.kind === kind);
   }
   text(node, env) { return node?.getText(env.record.ast) || ''; }
-  record(fact, conditions = [], depth = 0, binding, role) {
+  record(fact, conditions = [], depth = 0, binding, role, value) {
     if (!this.active || !fact) return;
     if (this.active.trace.length >= 1800) { this.active.truncated = true; return; }
     const conditionsAll = [...new Set([...conditions])];
-    this.active.trace.push({ nodeId: fact.id, depth, conditions: conditionsAll, binding, role: role || fact.kind });
+    this.active.trace.push({ nodeId: fact.id, depth, conditions: conditionsAll, binding, role: role || fact.kind, ...(value === undefined ? {} : { value }), ...this.frameInfo() });
     this.active.nodeIds.add(fact.id);
+  }
+  frameInfo() {
+    return this.frame ? { frameId: this.frame.id, framePath: this.frame.path, scopeNodeId: this.frame.nodeId } : {};
+  }
+  business(item) {
+    if (!this.active || this.active.truncated) return;
+    this.active.business.push({ ...this.frameInfo(), order: Math.max(0, this.active.trace.length - 1), ...item, conditions: [...item.conditions] });
   }
   dynamicFact(node, env, kind, label, meta) {
     const loc = this.ctx.script.location(env.record, node);
@@ -52,7 +73,7 @@ export class ReaderTrace {
   }
   get(value, key, conditions = [], depth = 0) {
     if (!value) return unknown(String(key));
-    if (this.readSet) this.readSet.add(this.valueKey(value, key));
+    this.read(value, key);
     if (value.t === 'namespace') return this.export(value.record, key);
     if (value.t === 'external') return { ...value, name: `${value.name}.${key}` };
     if (value.t === 'ref' && key === 'value') return value.value;
@@ -62,18 +83,143 @@ export class ReaderTrace {
     if (value.t === 'row' && key === 'dataValues') return value;
     if (value.props) {
       if (value.props.has(key)) return value.props.get(key);
-      if (value.t === 'unknown' || value.open) { const child = unknown(`${show(value)}.${key}`); value.props.set(key, child); return child; }
+      if (value.t === 'unknown' || value.open) { const child = this.provenance.project(value, key, unknown(`${show(value)}.${key}`)); this.write(value.props, key, child); return child; }
       return undef();
     }
     if (value.t === 'literal' && value.value != null && key === 'length') return literal(String(value.value).length);
     return unknown(`${show(value)}.${key}`);
   }
-  put(value, key, next) {
+  put(value, key, next, fact) {
     if (!value) return;
+    this.markWrite(value, key, fact);
+    if (value.t === 'response' && key === 'statusCode') this.write(value, 'status', next);
+    else if (value.t === 'ref' && key === 'value') this.write(value, 'value', next);
+    else if (value.t === 'field-ref' && key === 'value') this.put(value.object, value.key, next, fact);
+    else if (value.props) this.write(value.props, key, next);
+  }
+  markWrite(value, key, fact) {
     this.active?.changed.add(this.valueKey(value, key));
-    if (value.t === 'ref' && key === 'value') value.value = next;
-    else if (value.t === 'field-ref' && key === 'value') this.put(value.object, value.key, next);
-    else if (value.props) value.props.set(key, next);
+    this.active?.written.add(this.valueKey(value, key));
+    if (fact && this.active) {
+      const slot = this.valueKey(value, key);
+      if (!this.active.writeEvidence.has(slot)) this.active.writeEvidence.set(slot, new Set());
+      this.active.writeEvidence.get(slot).add(fact.id);
+    }
+  }
+  write(owner, key, value) {
+    if (this.journal?.allowed.has(owner)) {
+      let slots = this.journal.get(owner);
+      if (!slots) this.journal.set(owner, slots = new Map());
+      if (!slots.has(key)) slots.set(key, { had: owner instanceof Map ? owner.has(key) : Object.hasOwn(owner, key), before: owner instanceof Map ? owner.get(key) : owner[key] });
+    }
+    if (owner instanceof Map) owner.set(key, value); else owner[key] = value;
+  }
+  // Explore alternatives from the same state. A conditional write must not
+  // silently become the definite input of a later user action.
+  mutableOwners(env) {
+    const owners = new Set(), visited = new Set();
+    const visit = value => {
+      if (!value || typeof value !== 'object' || visited.has(value)) return;
+      visited.add(value);
+      if (value instanceof Environment) { owners.add(value.values); for (const item of value.values.values()) visit(item); visit(value.parent); return; }
+      if (value.props instanceof Map) { owners.add(value.props); for (const item of value.props.values()) visit(item); }
+      if (['ref', 'response'].includes(value.t)) owners.add(value);
+      if (value.t === 'literal') return;
+      for (const key of ['value', 'body', 'object', 'item', 'fn', 'env']) visit(value[key]);
+      for (const item of value.items || []) visit(item);
+    };
+    for (const root of [env, ...this.modules.values(), ...this.instances.map(instance => instance.env)]) visit(root);
+    return owners;
+  }
+  alternatives(actions, env) {
+    const outer = this.journal, branches = [];
+    const allowed = this.mutableOwners(env);
+    const active = this.active, written = active && new Set(active.written);
+    for (const action of actions) {
+      const journal = new Map(); journal.allowed = allowed; this.journal = journal;
+      if (active) active.written = new Set(written);
+      let result;
+      try { result = action(); }
+      catch (error) { if (!(error instanceof TraceThrow)) throw error; result = { returned: true, exits: error.exits }; }
+      finally {
+        // Returned objects may point into the state about to be restored.
+        // Preserve each branch's value before undoing its mutable writes.
+        if (result?.exits) result.exits = result.exits.map(exit => ({ ...exit, value: this.branchValue(exit.value) }));
+        for (const [owner, slots] of journal) for (const [key, change] of slots) {
+          change.after = owner instanceof Map ? owner.get(key) : owner[key];
+          if (change.had) { if (owner instanceof Map) owner.set(key, change.before); else owner[key] = change.before; }
+          else if (owner instanceof Map) owner.delete(key); else delete owner[key];
+        }
+        this.journal = outer;
+      }
+      branches.push({ journal, result, written: active && new Set(active.written) });
+    }
+    const continuing = branches.filter(branch => !branch.result?.returned);
+    const joined = continuing.length ? continuing : branches;
+    if (active) active.written = new Set([...joined[0].written].filter(key => joined.every(branch => branch.written.has(key))));
+    const owners = new Set(joined.flatMap(branch => [...branch.journal.keys()]));
+    for (const owner of owners) {
+      const keys = new Set(joined.flatMap(branch => [...(branch.journal.get(owner)?.keys() || [])]));
+      for (const key of keys) {
+        const original = owner instanceof Map ? owner.get(key) : owner[key];
+        const values = joined.map(branch => branch.journal.get(owner)?.get(key)?.after ?? original ?? undef());
+        this.write(owner, key, values.reduce((a, b) => this.join(a, b)));
+      }
+    }
+    return branches.map(branch => branch.result);
+  }
+  branchValue(value, seen = new Map(), budget = { left: 256 }, depth = 0) {
+    if (!value || !['object', 'row', 'unknown', 'array', 'ref'].includes(value.t)) return value;
+    if (seen.has(value)) return seen.get(value);
+    if (depth > 5 || --budget.left < 0) {
+      this.active?.notes.add('分支返回值摘录超过 5 层或 256 个对象；更深取值保留未知。');
+      return unknown('分支返回值超出展开范围');
+    }
+    const copy = { ...value }; seen.set(value, copy);
+    if (value.props) copy.props = new Map([...value.props].map(([key, item]) => [key, this.branchValue(item, seen, budget, depth + 1)]));
+    if (value.items) copy.items = value.items.map(item => this.branchValue(item, seen, budget, depth + 1));
+    if (value.t === 'ref') copy.value = this.branchValue(value.value, seen, budget, depth + 1);
+    return copy;
+  }
+  join(left, right, depth = 0) {
+    if (left === right) return left;
+    if (left?.t === 'literal' && right?.t === 'literal' && left.value === right.value) return this.provenance.join(left, right, { t: 'literal', value: left.value });
+    const value = unknown('取决于分支');
+    if (depth < 3) {
+      const keys = new Set([...(left?.props?.keys() || []), ...(right?.props?.keys() || [])]);
+      const field = (item, key) => item?.props?.get(key) || (item?.open || item?.t === 'unknown' ? this.provenance.project(item, key, unknown(key)) : undef());
+      if (keys.size > 64 && (left?.resultOrigins?.length || right?.resultOrigins?.length)) this.provenance.limited();
+      for (const key of [...keys].slice(0, 64)) value.props.set(key, this.join(field(left, key), field(right, key), depth + 1));
+    } else if ((left?.props?.size || right?.props?.size) && (left?.resultOrigins?.length || right?.resultOrigins?.length)) {
+      this.provenance.limited();
+    }
+    return this.provenance.join(left, right, value);
+  }
+  values(value, depth = 0, seen = new Set(), budget = { left: 40 }) {
+    if (!value?.props || depth > 2 || seen.has(value)) return [];
+    seen.add(value);
+    return [...value.props].flatMap(([field, item]) => {
+      if (budget.left-- <= 0) { this.active?.notes.add('字段摘录最多保留 40 项；其余字段未在业务说明中展开。'); return []; }
+      this.read(value, field);
+      const nested = this.values(item, depth + 1, seen, budget);
+      return [{ field, value: show(item) }, ...nested.map(child => ({ field: `${field}.${child.field}`, value: child.value }))];
+    });
+  }
+  read(value, key) {
+    const slot = this.valueKey(value, key);
+    this.readSet?.add(slot);
+    if (this.active && !this.active.written.has(slot)) this.active.reads.add(slot);
+  }
+  fieldState(fields, instance) {
+    const previous = this.active, readSet = this.readSet;
+    this.active = null;
+    try {
+      return fields.map(field => {
+        const reads = new Set(); this.readSet = reads;
+        const value = this.expression(field.meta.model, instance.env);
+        return { fieldId: field.id, label: field.label, value: show(value), reads, slot: [...reads].at(-1) };
+      });
+    } finally { this.active = previous; this.readSet = readSet; }
   }
   valueKey(value, key) {
     if (!this.valueIds.has(value)) this.valueIds.set(value, ++this.valueSequence);
@@ -96,6 +242,7 @@ export class ReaderTrace {
     if (!record) return null;
     if (!instance && this.modules.has(record.file.id)) return this.modules.get(record.file.id);
     const env = new Environment(null, record, instance);
+    env.runtime = this;
     if (!instance) this.modules.set(record.file.id, env);
     if (instance) instance.env = env;
     const active = this.active;
@@ -158,12 +305,13 @@ export class ReaderTrace {
   }
   assign(node, value, env, conditions, depth) {
     node = this.ctx.script.unwrap(node);
+    const fact = this.fact(node.parent, env, 'assignment') || this.ctx.nodeMap.get(this.active?.trace[0]?.nodeId);
     if (ts.isIdentifier(node)) {
       const previous = env.get(node.text);
-      if (env.record.synthetic && previous.t === 'ref') this.put(previous, 'value', value);
-      else env.set(node.text, value);
+      if (env.record.synthetic && previous.t === 'ref') this.put(previous, 'value', value, fact);
+      else env.set(node.text, value, false, fact);
     }
-    else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) this.put(this.eval(node.expression, env, conditions, depth), ts.isPropertyAccessExpression(node) ? node.name.text : show(this.eval(node.argumentExpression, env)).replace(/^"|"$/g, ''), value);
+    else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) this.put(this.eval(node.expression, env, conditions, depth), ts.isPropertyAccessExpression(node) ? node.name.text : show(this.eval(node.argumentExpression, env)).replace(/^"|"$/g, ''), value, fact);
   }
   eval(node, env, conditions = [], depth = 0) {
     if (!node) return undef();
@@ -185,7 +333,14 @@ export class ReaderTrace {
     if (ts.isObjectLiteralExpression(node)) {
       const value = object();
       for (const property of node.properties) {
-        if (ts.isSpreadAssignment(property)) { const spread = this.eval(property.expression, env, conditions, depth + 1); if (spread.props) for (const [key, item] of spread.props) value.props.set(key, item); if (spread.t === 'unknown' || spread.open) value.open = true; }
+        if (ts.isSpreadAssignment(property)) {
+          const spread = this.eval(property.expression, env, conditions, depth + 1);
+          if (spread.t === 'unknown' || spread.open) {
+            for (const [key, previous] of value.props) if (!spread.props?.has(key)) value.props.set(key, this.join(previous, unknown('展开对象可能覆盖此字段')));
+            value.open = true;
+          }
+          if (spread.props) for (const [key] of spread.props) value.props.set(key, this.get(spread, key));
+        }
         else { const key = property.name?.getText(env.record.ast).replace(/^['"]|['"]$/g, ''); if (key) value.props.set(key, ts.isMethodDeclaration(property) ? this.function(property, env) : this.eval(ts.isShorthandPropertyAssignment(property) ? property.name : property.initializer, env, conditions, depth + 1)); }
       }
       return value;
@@ -206,7 +361,7 @@ export class ReaderTrace {
     if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
       if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment) {
-        const value = this.eval(node.right, env, conditions, depth + 1); this.record(this.fact(node, env, 'assignment'), conditions, depth, `${this.text(node.left, env)} ← ${this.text(node.right, env)}`); this.assign(node.left, value, env, conditions, depth); return value;
+        const value = this.eval(node.right, env, conditions, depth + 1); this.record(this.fact(node, env, 'assignment'), conditions, depth, `${this.text(node.left, env)} ← ${this.text(node.right, env)}`, undefined, show(value)); this.assign(node.left, value, env, conditions, depth); return value;
       }
       const left = this.eval(node.left, env, conditions, depth + 1);
       if ([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(op)) {
@@ -214,7 +369,7 @@ export class ReaderTrace {
         const useRight = op === ts.SyntaxKind.BarBarToken ? condition === false : condition === true;
       if (condition !== undefined) return useRight ? this.eval(node.right, env, conditions, depth + 1) : left;
         const right = this.eval(node.right, env, [...conditions, op === ts.SyntaxKind.AmpersandAmpersandToken ? this.text(node.left, env) : `候选分支：${this.text(node.left, env)}`], depth + 1);
-        if (op === ts.SyntaxKind.AmpersandAmpersandToken) return right;
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken) return this.join(left, right);
         // Unknown || fallback is not the fallback alone: preserve possible loaded fields.
         return { t: 'unknown', text: this.text(node, env), props: new Map(right?.props || []), item: left.item || right?.item };
       }
@@ -248,12 +403,21 @@ export class ReaderTrace {
     const args = node.arguments.map(arg => this.eval(arg, env, conditions, depth + 1));
     this.record(fact, conditions, depth);
     if (fact?.kind === 'http-request') {
+      this.business({ kind: 'request', label: `请求 ${fact.meta.method || ''} ${fact.meta.path || fact.label}`, nodeIds: [fact.id], conditions, values: this.values(args[1]), resolution: 'candidate' });
       const matches = this.ctx.httpMatches.get(fact.id) || [];
+      const requestNumber = this.active ? ++this.active.httpRequests : 0;
+      if (/^(POST|PUT|PATCH)$/i.test(fact.meta.method || '')) this.provenance.consume(args[1], {
+        requestNodeId: fact.id, routeId: matches.length === 1 ? matches[0].id : undefined,
+        conditions: [...conditions], requestNumber
+      }, show);
       if (this.active && matches.length === 1) {
-        const route = matches[0], entry = this.entries.get(route.meta.handlerId), response = { t: 'response', body: unknown('HTTP 响应') };
+        const route = matches[0], entry = this.entries.get(route.meta.handlerId), response = { t: 'response', body: unknown('HTTP 响应'), responses: [],
+          resultSource: { stepId: this.active.evidenceStepId, requestNodeId: fact.id, routeId: route.id, requestNumber } };
         this.record(route, [...conditions, '端点候选：未完整验证有序中间件'], depth + 1);
-        if (entry) this.invoke(this.function(entry.node, this.module(entry.record)), [object({ body: args[1] || unknown('请求体'), params: unknown('路径参数'), query: unknown('查询参数') }), response, unknown('next')], conditions, depth + 2);
-        return response.body;
+        if (entry) this.invoke(this.function(entry.node, this.module(entry.record)), [object({ body: args[1] || unknown('请求体'), params: unknown('路径参数'), query: unknown('查询参数') }), response, unknown('next')], [...conditions, '端点候选：未完整验证有序中间件'], depth + 2);
+        // An early response in a returning branch is not the mutable state of
+        // the continuing branch, but it remains a possible HTTP result.
+        return response.responses.length ? response.responses.map(item => item.body).reduce((a, b) => this.join(a, b)) : response.body;
       }
       return unknown(`响应(${fact.meta.path || fact.label})`);
     }
@@ -268,13 +432,27 @@ export class ReaderTrace {
         const isWrite = /^(create|bulkCreate|update|destroy|save|upsert)$/.test(operation);
         const fields = value => [...(value?.props || [])].filter(([, v]) => v.t === 'literal' && v.value !== undefined).map(([field, value]) => ({ field, value: value.value }));
         this.active.effects.push({ nodeId: storageFact.id, resource, projectId: storageFact.projectId, operation, write: isWrite, fields: fields(isWrite ? args[0] : this.get(args[0], 'where')), conditions: [...conditions] });
+        this.business({ kind: isWrite ? 'write' : 'read', label: `${isWrite ? operation === 'destroy' ? '删除' : /create/i.test(operation) ? '创建' : '更新' : '读取'} ${resource} 记录`, nodeIds: [storageFact.id], conditions, values: this.values(isWrite ? args[0] : this.get(args[0], 'where')), resolution: conditions.some(c => c.includes('端点候选')) ? 'candidate' : 'static' });
       }
       const row = { t: 'row', resource, open: true, props: new Map(/^(create|bulkCreate)$/.test(operation) ? args[0]?.props || [] : []) };
       if (operation === 'findAll') return { t: 'unknown', text: `${resource} 查询结果集合`, props: new Map(), item: row };
       if (operation === 'findAndCountAll') return object({ count: unknown('总数'), rows: { t: 'unknown', text: `${resource} 查询结果集合`, props: new Map(), item: row } });
       return row;
     }
-    if (receiver?.t === 'response' && ['send', 'json'].includes(member)) { receiver.body = args[0]; return args[0]; }
+    if (receiver?.t === 'response' && ['send', 'json', 'end', 'sendStatus'].includes(member)) {
+      if (member === 'sendStatus') this.write(receiver, 'status', args[0]);
+      const statusValue = receiver.status || literal(200);
+      const status = statusValue.t === 'literal' && Number.isInteger(statusValue.value) ? statusValue.value : undefined;
+      const body = member === 'sendStatus' ? unknown('HTTP 状态文本') : args[0] || undef();
+      if (fact) this.business({ kind: 'response', label: status === undefined ? '返回处理结果（HTTP 状态未确定）' : `返回 HTTP ${status}`, detail: show(body), branch: typeof status === 'number' && status >= 400 ? 'exception' : 'conditional', nodeIds: [fact.id], conditions, values: this.values(body), status, ...httpOutcome(status) });
+      if (receiver.responses && fact) {
+        const source = { ...receiver.resultSource, responseNodeId: fact.id, conditions: [...conditions], status,
+          id: `${receiver.resultSource.stepId}:http:${receiver.resultSource.requestNumber}:response:${receiver.responses.length}` };
+        receiver.responses.push({ body: this.provenance.response(body, source), status });
+      }
+      this.write(receiver, 'body', body); return receiver;
+    }
+    if (receiver?.t === 'response' && member === 'status') this.write(receiver, 'status', args[0] || unknown('HTTP 状态'));
     if (receiver?.t === 'response') return receiver;
     if (receiver?.t === 'external' && receiver.library === 'element-plus' && receiver.name === 'ElMessageBox' && member === 'confirm') return { t: 'promise', value: literal(true), condition: '用户确认；取消不调用成功回调' };
     if (receiver?.t === 'promise' && member === 'then') return this.invoke(args[0], [receiver.value], [...conditions, receiver.condition || 'Promise 成功返回'], depth + 1);
@@ -295,7 +473,7 @@ export class ReaderTrace {
       if (env.instance && builtin === 'onMounted') env.instance.lifecycles.push({ fn: args[0], fact });
       return undef();
     }
-    if (callee === 'Object.assign') { for (const source of args.slice(1)) for (const [key, value] of source?.props || []) this.put(args[0], key, value); return args[0]; }
+    if (callee === 'Object.assign') { for (const source of args.slice(1)) for (const [key] of source?.props || []) this.put(args[0], key, this.get(source, key), fact); return args[0]; }
     if (callee === 'Object.keys') return args[0]?.t === 'object' && !args[0].open ? array([...args[0].props.keys()].map(literal)) : unknown('对象字段集合');
     if (callee === 'Object.entries') return unknown('对象条目集合');
     if (callee === 'Array.isArray') return args[0]?.t === 'array' ? literal(true) : args[0]?.t === 'unknown' ? unknown(callee) : literal(false);
@@ -304,7 +482,7 @@ export class ReaderTrace {
     if (callee === 'Promise.all') return args[0] || unknown('并行结果');
     if (['String', 'Number', 'Boolean'].includes(callee)) return args[0]?.t === 'literal' ? literal(callee === 'String' ? String(args[0].value) : callee === 'Number' ? Number(args[0].value) : Boolean(args[0].value)) : unknown(this.text(node, env));
     if (receiver?.t === 'form' && member === 'validate') {
-      if (this.active) this.active.notes.add('表单校验失败会停止提交；以下提交链以校验通过为条件。');
+      if (this.active) this.active.notes.add('校验通过与未通过分别展开；是否停止提交以回调中的实际控制流为准。');
       const definition = receiver.instance.descriptor.refs.find(ref => ref.name === receiver.name);
       if (definition?.rules && this.active) {
         const rules = this.expression(definition.rules, receiver.instance.env);
@@ -312,8 +490,18 @@ export class ReaderTrace {
         if (required.length) this.active.notes.add(`表单必填：${required.join('、')}。`);
         const source = this.ctx.nodes.find(n => n.fileId === receiver.instance.descriptor.file.id && n.kind === 'assignment' && n.meta.target === definition.rules);
         this.record(source, [...conditions, '表单规则声明'], depth + 1);
+        if (fact) this.business({ kind: 'validation', label: required.length ? `校验必填项：${required.join('、')}` : '校验表单规则', nodeIds: [fact.id, source?.id].filter(Boolean), conditions });
       }
-      return this.invoke(args[0], [literal(true)], [...conditions, '表单校验通过'], depth + 1);
+      if (this.active && fact && !definition?.rules) this.business({ kind: 'validation', label: '校验表单', nodeIds: [fact.id], conditions });
+      if (args[0]?.t !== 'function') {
+        this.active?.notes.add('此校验调用没有可解析的回调；Promise 校验结果尚未求解。');
+        return unknown('表单校验结果');
+      }
+      const outcomes = this.alternatives([true, false].map(valid => () => {
+        const result = this.invoke(args[0], [literal(valid)], [...conditions, valid ? '表单校验通过' : '表单校验未通过'], depth + 1);
+        return { returned: false, value: result };
+      }), env);
+      return this.join(outcomes[0].value, outcomes[1].value);
     }
     if (['map', 'filter', 'find', 'forEach', 'some', 'every'].includes(member) && args[0]?.t === 'function') {
       const item = receiver?.items?.[0] || receiver?.item || unknown(`${this.text(expression.expression, env)} 中的元素`);
@@ -321,13 +509,29 @@ export class ReaderTrace {
       return member === 'find' ? item : member === 'map' ? { t: 'unknown', text: '映射结果集合', props: new Map(), item: result } : member === 'forEach' ? undef() : unknown(this.text(node, env));
     }
     if (member === 'includes' && receiver?.t === 'array' && args[0]?.t === 'literal' && receiver.items.every(v => v.t === 'literal')) return literal(receiver.items.some(v => v.value === args[0].value));
-    if (fn?.t === 'function') return this.invoke(fn, args, conditions, depth + 1, fact);
+    if (fn?.t === 'function') {
+      let parent = node.parent;
+      while (parent && (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent))) parent = parent.parent;
+      const isAsync = fn.node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword);
+      const awaited = ts.isAwaitExpression(parent);
+      try { return this.invoke(fn, args, isAsync && !awaited ? [...conditions] : conditions, depth + 1, fact); }
+      catch (error) {
+        if (error instanceof TraceThrow && isAsync && !awaited) {
+          this.active?.notes.add('未等待的异步函数抛出对应 Promise 拒绝，不同步中止调用方；完整 Promise 传播尚未展开。');
+          return unknown('未等待的 Promise 拒绝');
+        }
+        throw error;
+      }
+    }
     if (this.active && ['setInterval', 'setTimeout'].includes(callee)) this.active.notes.add(`${callee} 注册后等待独立触发，不在当前调用中立即执行回调。`);
     return unknown(this.text(node, env).slice(0, 180));
   }
   invoke(fn, args = [], conditions = [], depth = 0, callsite) {
     if (fn?.t !== 'function') return unknown('未解析回调');
     if (depth > 30 || (this.active && ++this.active.calls > 450)) { if (this.active) this.active.truncated = true; return unknown('展开深度或调用预算'); }
+    const previousFrame = this.frame;
+    const frameId = `call:${++this.frameSequence}`;
+    this.frame = { id: frameId, path: [...(previousFrame?.path || []), frameId], nodeId: fn.fact?.id };
     this.record(fn.fact, conditions, depth, fn.node.parameters.map((p, i) => `${p.name.getText(fn.env.record.ast)} ← ${show(args[i])}`).join('；'));
     if (callsite && fn.fact && this.active?.id.startsWith('scenario:')) this.ctx.addEdge(callsite.id, fn.fact.id, 'context-call', '当前入口的回调/函数绑定', [{ fileId: callsite.fileId, line: callsite.line, endLine: callsite.endLine }], conditions.join('；'), 'static', this.active.id);
     const env = new Environment(fn.env);
@@ -336,17 +540,40 @@ export class ReaderTrace {
       if (arg.t === 'literal' && arg.value === undefined && p.initializer) arg = this.eval(p.initializer, env, conditions, depth);
       this.bind(p.name, arg, env);
     }
-    if (ts.isBlock(fn.node.body)) return this.block(fn.node.body.statements, env, conditions, depth)?.value || undef();
-    return this.eval(fn.node.body, env, conditions, depth);
+    try {
+      if (!ts.isBlock(fn.node.body)) return this.eval(fn.node.body, env, conditions, depth);
+      const flow = this.block(fn.node.body.statements, env, conditions, depth);
+      const exits = flow.exits || [];
+      for (const exit of exits.filter(exit => exit.kind === 'return' && exit.nodeId && exit.value?.t !== 'response')) {
+        const rejected = exit.empty && exit.conditions.includes('表单校验未通过');
+        this.business({ kind: exit.empty ? 'stop' : 'return', label: rejected ? '校验未通过，结束当前函数' : exit.empty ? '结束当前函数' : '返回函数结果',
+          detail: exit.detail, values: exit.values, nodeIds: [exit.nodeId], conditions: exit.conditions, order: exit.order,
+          outcome: rejected ? 'rejected' : 'returned', outcomeDetail: '这是当前函数的返回；调用方仍可能继续处理，不代表整个场景已结束。' });
+      }
+      const thrown = exits.filter(exit => exit.kind === 'throw');
+      const values = exits.filter(exit => exit.kind === 'return').map(exit => exit.value || undef());
+      if (!flow.returned) values.push(undef());
+      if (!values.length && thrown.length) throw new TraceThrow(thrown);
+      if (thrown.length) {
+        // Continuing the caller is conditional on this invocation returning.
+        // Keep a visible guard instead of treating a thrown value as a return.
+        conditions.push(`调用 ${fn.fact?.label || '函数'} 正常返回；抛出异常的分支不继续`);
+      }
+      return values.length ? values.reduce((a, b) => this.join(a, b)) : undef();
+    } finally { this.frame = previousFrame; }
   }
   block(statements, env, conditions, depth) {
-    let active = [...conditions];
+    const active = [...conditions], exits = [];
     for (const s of statements) if (ts.isFunctionDeclaration(s) && s.name) env.set(s.name.text, this.function(s, env), true);
     for (const statement of statements) {
-      const result = this.statement(statement, env, active, depth);
-      if (result?.returned) return result;
-      if (result?.guard) active.push(result.guard);
+      let result;
+      try { result = this.statement(statement, env, active, depth); }
+      catch (error) { if (!(error instanceof TraceThrow)) throw error; result = { returned: true, exits: error.exits }; }
+      exits.push(...(result?.exits || []));
+      if (result?.returned) return { returned: true, exits };
+      active.push(...(result?.guards || []));
     }
+    return { returned: false, exits, guards: active.slice(conditions.length) };
   }
   statement(node, env, conditions, depth) {
     if (!node || this.active?.truncated) return;
@@ -356,25 +583,57 @@ export class ReaderTrace {
       this.bind(declaration.name, value, env); this.record(this.fact(declaration, env, 'assignment'), conditions, depth);
     }
     else if (ts.isExpressionStatement(node)) this.eval(node.expression, env, conditions, depth);
-    else if (ts.isReturnStatement(node)) { const value = this.eval(node.expression, env, conditions, depth); this.record(this.fact(node, env, 'return'), conditions, depth); return { returned: true, value }; }
-    else if (ts.isThrowStatement(node)) { this.record(this.fact(node, env, 'error'), conditions, depth); return { returned: true, value: unknown('异常终止') }; }
+    else if (ts.isReturnStatement(node)) {
+      const value = this.eval(node.expression, env, conditions, depth), fact = this.fact(node, env, 'return');
+      this.record(fact, conditions, depth, undefined, undefined, show(value));
+      return { returned: true, exits: [{ kind: 'return', value, conditions: [...conditions], nodeId: fact?.id, order: (this.active?.trace.length || 1) - 1, empty: !node.expression, detail: show(value), values: this.values(value) }] };
+    }
+    else if (ts.isThrowStatement(node)) {
+      const value = this.eval(node.expression, env, conditions, depth);
+      this.record(this.fact(node, env, 'error'), conditions, depth);
+      return { returned: true, exits: [{ kind: 'throw', value, conditions: [...conditions] }] };
+    }
     else if (ts.isIfStatement(node)) {
       const value = truth(this.eval(node.expression, env, conditions, depth)); const text = this.text(node.expression, env);
-      this.record(this.fact(node.expression, env, 'condition'), conditions, depth);
-      if (value !== undefined) return this.statement(value ? node.thenStatement : node.elseStatement, env, [...conditions, value ? text : `!(${text})`], depth);
-      const yes = this.statement(node.thenStatement, env, [...conditions, text], depth);
-      const no = node.elseStatement && this.statement(node.elseStatement, env, [...conditions, `!(${text})`], depth);
-      if (yes?.returned && no?.returned) return { returned: true, value: unknown(`分支结果：${text}`) };
-      if (yes?.returned) return { guard: `!(${text})` };
-      if (no?.returned) return { guard: text };
-    } else if (ts.isTryStatement(node)) {
-      const result = this.statement(node.tryBlock, env, [...conditions, '正常路径；前置调用返回成功'], depth);
-      if (node.catchClause) {
-        const catchEnv = new Environment(env); if (node.catchClause.variableDeclaration) this.bind(node.catchClause.variableDeclaration.name, unknown('捕获异常'), catchEnv);
-        this.statement(node.catchClause.block, catchEnv, [...conditions, '异常分支；不与正常路径串行'], depth);
+      this.record(this.fact(node.expression, env, 'condition'), conditions, depth, value === undefined ? '条件未确定；分别展开两侧' : value ? '当前上下文条件成立' : '当前上下文条件不成立');
+      if (value !== undefined) {
+        const guard = value ? text : `!(${text})`;
+        const result = this.statement(value ? node.thenStatement : node.elseStatement, env, [...conditions, guard], depth);
+        return { ...result, guards: [guard, ...(result?.guards || [])] };
       }
-      if (node.finallyBlock) this.statement(node.finallyBlock, env, conditions, depth);
-      return result;
+      const [yes, no] = this.alternatives([
+        () => this.statement(node.thenStatement, env, [...conditions, text], depth),
+        () => node.elseStatement && this.statement(node.elseStatement, env, [...conditions, `!(${text})`], depth)
+      ], env);
+      const exits = [...(yes?.exits || []), ...(no?.exits || [])];
+      if (yes?.returned && no?.returned) return { returned: true, exits };
+      if (yes?.returned) return { exits, guards: [`!(${text})`, ...(no?.guards || [])] };
+      if (no?.returned) return { exits, guards: [text, ...(yes?.guards || [])] };
+      const continued = (guard, branch) => [guard, ...(branch?.guards || [])].map(value => `(${value})`).join(' && ');
+      return { exits, guards: yes?.guards?.length || no?.guards?.length ? [`(${continued(text, yes)}) || (${continued(`!(${text})`, no)})`] : [] };
+    } else if (ts.isTryStatement(node)) {
+      const [result, caught] = this.alternatives([
+        () => this.statement(node.tryBlock, env, [...conditions, '正常路径；前置调用返回成功'], depth),
+        () => {
+          if (!node.catchClause) return { returned: true, exits: [{ kind: 'throw', value: unknown('调用可能抛出异常'), conditions: [...conditions, '异常向上层传播'] }] };
+          const catchEnv = new Environment(env); if (node.catchClause.variableDeclaration) this.bind(node.catchClause.variableDeclaration.name, unknown('捕获异常'), catchEnv);
+          return this.statement(node.catchClause.block, catchEnv, [...conditions, '异常分支；不与正常路径串行，失败前写入未重建'], depth);
+        }
+      ], env);
+      const normalExits = (result?.exits || []).filter(exit => exit.kind !== 'throw');
+      const exits = [...normalExits, ...(caught?.exits || [])];
+      const guards = result?.returned ? ['异常分支继续；正常路径已结束', ...(caught?.guards || [])] : caught?.returned ? ['正常路径继续；异常路径已结束', ...(result?.guards || [])] : [];
+      const final = node.finallyBlock && this.statement(node.finallyBlock, env, conditions, depth);
+      if (final?.returned) return final;
+      const carried = exits.map(exit => {
+        // A reference returned before finally can be mutated there. Branch
+        // snapshots do not model that alias continuity, so never expose their
+        // stale fields as the final returned object.
+        const uncertainObject = node.finallyBlock?.statements.length && exit.kind === 'return' && ['object', 'row', 'array', 'ref'].includes(exit.value?.t);
+        if (uncertainObject) this.active?.notes.add('finally 之后的返回对象别名与字段变化尚未求解；该返回对象保留未知。');
+        return { ...exit, ...(uncertainObject ? { value: unknown('finally 后的返回对象取值未确定'), detail: 'finally 后的返回对象取值未确定', values: [] } : {}), conditions: [...exit.conditions, ...(final?.guards || [])] };
+      });
+      return { returned: Boolean(result?.returned && caught?.returned), exits: [...carried, ...(final?.exits || [])], guards: [...guards, ...(final?.guards || [])] };
     } else if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
       const list = this.eval(node.expression, env, conditions, depth); const inner = new Environment(env);
       const declaration = ts.isVariableDeclarationList(node.initializer) ? node.initializer.declarations[0].name : node.initializer;
@@ -382,11 +641,22 @@ export class ReaderTrace {
       this.statement(node.statement, inner, [...conditions, `循环：${this.text(node.expression, env)} 中的每个元素`], depth + 1);
     }
   }
-  start(id, action) {
+  start(id, action, evidenceStepId = id) {
     const previous = this.active;
-    this.active = { id, trace: [], nodeIds: new Set(), notes: new Set(), effects: [], changed: new Set(), calls: 0, truncated: false };
-    try { action(); } catch (error) { this.active.notes.add(`局部展开中断：${error.message}`); this.active.truncated = true; }
-    const result = this.active; this.active = previous; return result;
+    this.active = { id, evidenceStepId, trace: [], nodeIds: new Set(), notes: new Set(), effects: [], business: [], resultHandoffs: [], httpRequests: 0, handoffTruncated: false, changed: new Set(), written: new Set(), reads: new Set(), writeEvidence: new Map(), calls: 0, truncated: false };
+    try { action(); } catch (error) {
+      if (error instanceof TraceThrow) this.active.notes.add('此入口的已展开路径抛出异常；外层处理与失败前写入是否回滚仍需核对。');
+      else { this.active.notes.add(`局部展开中断：${error.message}`); this.active.truncated = true; }
+    }
+    const result = this.active;
+    if (id.startsWith('scenario:')) {
+      result.fieldWrites = [];
+      for (const instance of this.instances) for (const field of this.fieldState(instance.descriptor.fields, instance)) {
+        const nodeIds = [...new Set([...field.reads].flatMap(key => [...(result.writeEvidence.get(key) || [])]))];
+        if (nodeIds.length) result.fieldWrites.push({ fieldId: field.fieldId, nodeIds });
+      }
+    }
+    this.active = previous; return result;
   }
   mounted() {
     for (const instance of this.instances) for (const lifecycle of instance.lifecycles) {
@@ -396,10 +666,18 @@ export class ReaderTrace {
       this.expression(binding.meta.expression, instance.env); this.record(binding, ['响应状态通过模板绑定显示'], 0);
     }
   }
-  event(event, instance) {
-    this.record(event, event.conditions, 0);
-    const value = this.expression(event.meta.expression, instance.env, event.conditions, 1);
-    if (value?.t === 'function') this.invoke(value, [unknown(`事件参数：${event.label}`)], event.conditions, 1, event);
+  event(event, instance, availability) {
+    const conditions = [...new Set([...event.conditions, ...(availability?.checks || []).map(check => check.kind === 'enabled' ? `!(${check.expression})` : check.expression)])];
+    this.record(event, conditions, 0);
+    for (const check of availability?.checks || []) if (check.nodeId !== event.id) this.record(this.ctx.nodeMap.get(check.nodeId), conditions, 0, check.expression, 'event-availability', check.value);
+    const input = unknown(`事件参数：${event.label}`);
+    const env = new Environment(instance.env);
+    env.set('$event', input, true);
+    // A repeated selection has a fresh input. Reusing the preceding v-model
+    // value would manufacture a definite branch on the second change.
+    if (event.meta.event === 'change' && event.meta.model) this.input(event.meta.model, input, instance);
+    const value = this.expression(event.meta.expression, env, conditions, 1);
+    if (value?.t === 'function') this.invoke(value, [input], conditions, 1, event);
     this.renderChanges();
   }
   renderChanges() {
@@ -409,14 +687,34 @@ export class ReaderTrace {
       const expression = binding.meta.expression || binding.meta.model;
       if (!expression) continue;
       const reads = new Set(); this.readSet = reads;
-      this.start('render:dependency', () => this.expression(expression, instance.env));
+      let displayed;
+      this.start('render:dependency', () => { displayed = this.expression(expression, instance.env); });
       this.readSet = null;
-      if ([...reads].some(key => active.changed.has(key))) this.record(binding, [...binding.conditions, '本步骤更新的状态参与此界面绑定；实际渲染由框架安排'], 0, expression, 'render-update');
+      if ([...reads].some(key => active.changed.has(key))) this.record(binding, [...binding.conditions, '本步骤更新的状态参与此界面绑定；实际渲染由框架安排'], 0, expression, 'render-update', show(displayed));
     }
   }
   visible(event, instance) {
-    return (event.conditions || []).filter(c => !c.startsWith('重复项：')).every(c => truth(this.expression(c, instance.env)) !== false)
-      && (event.meta.disabled || []).every(c => truth(this.expression(c, instance.env)) !== true);
+    return this.availability(event, instance).status !== 'blocked';
+  }
+  availability(event, instance, container) {
+    const previous = this.active, readSet = this.readSet;
+    this.active = null;
+    try {
+      const checks = [
+        ...(event.meta.guardSources || [
+          ...(event.conditions || []).filter(c => !c.startsWith('重复项：')).map(expression => ({ kind: 'visible', expression, nodeId: event.id })),
+          ...(event.meta.disabled || []).map(expression => ({ kind: 'enabled', expression, nodeId: event.id }))
+        ]),
+        ...(container ? [{ kind: 'container-open', expression: container.meta.model, nodeId: container.id }] : [])
+      ].map(check => {
+        const reads = new Set(); this.readSet = reads;
+        let value;
+        try { value = this.expression(check.expression, instance.env); } catch { value = unknown('条件求值中断'); }
+        const known = truth(value);
+        return { ...check, value: show(value), reads, status: known === undefined ? 'unknown' : known === (check.kind !== 'enabled') ? 'satisfied' : 'blocked' };
+      });
+      return { checks, status: availabilityStatus(checks) };
+    } finally { this.active = previous; this.readSet = readSet; }
   }
   openContainers() {
     return this.instances.flatMap(instance => instance.descriptor.containers.filter(container => truth(this.expression(container.meta.model, instance.env)) === true).map(container => ({ instance, container })));
@@ -424,27 +722,27 @@ export class ReaderTrace {
   edit(fields, instance) {
     for (const field of fields) {
       this.record(field, field.conditions, 0);
-      const ast = ts.createSourceFile('input.ts', `(${field.meta.model})`, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-      const env = new Environment(instance.env, { ...instance.env.record, ast, synthetic: true });
-      this.assign(ast.statements[0].expression, unknown(`用户输入：${field.label}`), env, [], 0);
+      this.input(field.meta.model, unknown(`用户输入：${field.label}`), instance);
     }
+  }
+  input(model, value, instance) {
+    const ast = ts.createSourceFile('input.ts', `(${model})`, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const env = new Environment(instance.env, { ...instance.env.record, ast, synthetic: true });
+    this.assign(ast.statements[0].expression, value, env, [], 0);
   }
 }
 
-function description(ctx, result, fallback) {
-  const nodes = [...result.nodeIds].map(id => ctx.nodeMap.get(id));
-  const requests = [...new Set(nodes.filter(n => n.kind === 'http-request').map(n => n.label))];
-  const fieldNames = new Map([...ctx.vue.values()].flatMap(d => d.fields).map(f => [`${f.fileId}:${clean(f.meta.model).split('.').at(-1)}`, f.label]));
-  const changed = [...new Set(nodes.filter(n => n.kind === 'assignment' && !n.meta.declaration).map(n => fieldNames.get(`${n.fileId}:${clean(n.meta.target).split('.').at(-1)}`)).filter(Boolean))];
-  const writes = nodes.filter(n => n.kind === 'storage' && /create|update|destroy|save/.test(n.meta.operation));
-  return [fallback, changed.length && `按代码中的条件回填或更新：${changed.join('、')}。`, writes.length && '涉及持久化记录的创建或更新，可在代码视图查看具体对象与条件。', requests.length > 0 && `包含 ${requests.length} 类接口请求；请求地址、参数与返回处理可在代码视图展开。`].filter(Boolean).join('\n');
-}
 export function buildScenarios(ctx, options) {
   const scenarios = [];
+  const results = new Map();
   const used = new Set([...ctx.vue.values()].flatMap(d => d.components.map(n => n.meta.componentFileId)));
   const roots = [...ctx.vue.values()].filter(d => options.entries?.length ? options.entries.some(entry => entry === d.file.path || entry === `${ctx.projects.find(p => p.id === d.file.projectId).name}:${d.file.path}`) : !used.has(d.file.id) && /(^|\/)(views|pages)\//.test(d.file.path));
   if (options.entries?.length && !roots.length) throw new Error('--entry 未匹配到已加载 Vue 页面。');
-  const makeStep = (id, label, trigger, result, fallback, after = []) => ({ id, label, trigger, nodeIds: [...result.nodeIds], conditions: [], description: description(ctx, result, fallback), trace: result.trace, notes: [...result.notes], effects: result.effects, truncated: result.truncated, after });
+  const makeStep = (id, label, trigger, result, fallback, after = []) => {
+    results.set(id, result);
+    const business = describeBusiness(ctx, result);
+    return { id, label, trigger, nodeIds: [...result.nodeIds], conditions: result.trace[0]?.conditions || [], description: [fallback, business.summary].filter(Boolean).join('\n'), business, trace: result.trace, notes: [...result.notes], effects: result.effects, truncated: result.truncated, after };
+  };
   for (const descriptor of roots) {
     const topEvents = descriptor.events.filter(e => !e.meta.containerId && e.meta.event === 'click');
     if (topEvents.length > 30) ctx.diagnostic('ENTRY_BUDGET', `页面有 ${topEvents.length} 个点击入口，本预览展开前 30 个，其余保留模板事实。`, descriptor.file.id);
@@ -457,26 +755,106 @@ export function buildScenarios(ctx, options) {
       const opened = runtime.start(`${id}:entry`, () => runtime.event(entry, root));
       steps.push(makeStep(opened.id, entry.label, '用户点击', opened, `点击「${entry.label}」，展开当前事件实际绑定的处理逻辑。`, [init.id]));
       const containers = runtime.openContainers();
+      const continuityCoverage = { complete: false, budget: { ...CONTINUITY_BUDGET }, checked: 0, truncated: false };
       for (const { instance, container } of containers) {
-        const fields = instance.descriptor.fields.filter(f => f.meta.containerId === container.id && (f.meta.disabled || []).every(c => truth(runtime.expression(c, instance.env)) !== true));
-        if (fields.length) {
-          const form = runtime.start(`${id}:fields:${container.id}`, () => runtime.edit(fields, instance));
-          steps.push(makeStep(form.id, `填写表单：${fields.slice(0, 5).map(f => f.label).join('、')}${fields.length > 5 ? '等' : ''}`, '用户输入', form, '这些字段可由用户编辑；字段显隐和必填规则以对应源码为依据。', [opened.id]));
+        const fields = instance.descriptor.fields.filter(f => f.meta.containerId === container.id);
+        const editable = fields.filter(field => runtime.visible(field, instance));
+        if (editable.length) {
+          const form = runtime.start(`${id}:fields:${container.id}`, () => runtime.edit(editable, instance));
+          steps.push(makeStep(form.id, `填写表单：${editable.slice(0, 5).map(f => f.label).join('、')}${editable.length > 5 ? '等' : ''}`, '用户输入', form, '这些字段可由用户编辑；字段显隐和必填规则以对应源码为依据。', [opened.id]));
         }
         const events = instance.descriptor.events.filter(e => e.meta.containerId === container.id);
+        const eventId = event => `${id}:event:${event.id}`;
+        const eventLabel = event => event.meta.event === 'change' ? `选择${event.label}` : event.label;
+        const eventTrigger = event => event.meta.event === 'change' ? '用户选择（可选）' : '用户点击';
+        const retain = step => {
+          if (steps.some(item => item.id === step.id)) return;
+          const base = steps.find(item => item.eventId === step.eventId && !item.alternativeOf);
+          if (base) step.alternativeOf = base.id;
+          steps.push(step);
+        };
         for (const event of events.sort((a, b) => (a.meta.event === 'change' ? -1 : 0) - (b.meta.event === 'change' ? -1 : 0))) {
           // Each alternative starts from the same entry state: save/edit callbacks must not leak across cases.
           const branch = new ReaderTrace(ctx), branchRoot = branch.createInstance(descriptor.file.id);
-          branch.start('preparation:init', () => branch.mounted());
-          branch.start('preparation:entry', () => branch.event(entry, branchRoot));
+          branch.start('preparation:init', () => branch.mounted(), init.id);
+          branch.start('preparation:entry', () => branch.event(entry, branchRoot), opened.id);
           const branchInstance = branch.instances.find(i => i.id === instance.id);
-          if (!branchInstance || !branch.visible(event, branchInstance)) continue;
-          branch.start('preparation:fields', () => branch.edit(fields, branchInstance));
-          const result = branch.start(`${id}:event:${event.id}`, () => branch.event(event, branchInstance));
-          steps.push(makeStep(result.id, event.meta.event === 'change' ? `选择${event.label}` : event.label, event.meta.event === 'change' ? '用户选择（可选）' : '用户点击', result, event.meta.event === 'change' ? '从已加载选项取值并应用字段变化；具体取值取决于用户选择。' : `在当前弹窗上下文中点击「${event.label}」。`, [opened.id]));
+          if (!branchInstance) continue;
+          branch.start('preparation:fields', () => branch.edit(editable, branchInstance));
+          const availability = branch.availability(event, branchInstance, container);
+          if (availability.status === 'blocked') continue;
+          const result = branch.start(eventId(event), () => branch.event(event, branchInstance, availability));
+          const step = makeStep(result.id, eventLabel(event), eventTrigger(event), result, event.meta.event === 'change' ? '从已加载选项取值并应用字段变化；具体取值取决于用户选择。' : `在当前弹窗上下文中点击「${event.label}」。`, [opened.id]);
+          step.eventId = event.id;
+          step.availability = describeAvailability(event.id, availability, availability);
+          steps.push(step);
+        }
+        const choices = events.filter(event => event.meta.event === 'change');
+        const availableChoices = choices.filter(event => steps.some(step => step.id === eventId(event)));
+        for (const sequence of interactionSequences(choices, events.filter(event => event.meta.event === 'click'), availableChoices)) {
+          if (continuityCoverage.checked >= CONTINUITY_BUDGET.sequences) { continuityCoverage.truncated = true; break; }
+          continuityCoverage.checked++;
+          const { choices, target } = sequence;
+          const branch = new ReaderTrace(ctx), branchRoot = branch.createInstance(descriptor.file.id);
+          branch.start('preparation:init', () => branch.mounted(), init.id);
+          branch.start('preparation:entry', () => branch.event(entry, branchRoot), opened.id);
+          const branchInstance = branch.instances.find(item => item.id === instance.id);
+          if (!branchInstance) continue;
+          branch.start('preparation:fields', () => branch.edit(editable, branchInstance));
+          const history = [], pending = [], contexts = new Set();
+          const observedEvents = [...new Set([...choices, target])];
+          const observe = () => new Map(observedEvents.map(event => [event.id, branch.availability(event, branchInstance, container)]));
+          const initialAvailability = observe();
+          let currentAvailability = initialAvailability;
+          const cleanup = () => {
+            const discard = new Set([...contexts].filter(context => !steps.some(step => step.id === context)));
+            const unused = new Set(ctx.nodes.filter(node => discard.has(node.meta?.contextId)).map(node => node.id));
+            ctx.nodes = ctx.nodes.filter(node => !unused.has(node.id));
+            for (const nodeId of unused) ctx.nodeMap.delete(nodeId);
+            ctx.edges = ctx.edges.filter(edge => {
+              if (!discard.has(edge.contextId) && !unused.has(edge.from) && !unused.has(edge.to)) return true;
+              ctx.edgeIds.delete(edge.id); return false;
+            });
+          };
+          for (const choice of choices) {
+            const availability = currentAvailability.get(choice.id);
+            if (availability.status === 'blocked') break;
+            const context = `${eventId(choice)}${history.length ? `:after:${choices.slice(0, history.length).map(event => event.id).join(':')}` : ''}`;
+            contexts.add(context);
+            const before = branch.fieldState(fields, branchInstance);
+            const beforeAvailability = currentAvailability;
+            const result = branch.start(context, () => branch.event(choice, branchInstance, availability));
+            if (history.length) {
+              if (history.some(action => action.result.truncated)) { result.truncated = true; result.notes.add('此前操作的分析已截断，当前衔接亦不完整。'); }
+              const step = makeStep(context, eventLabel(choice), eventTrigger(choice), result, '在此前选择的状态上继续本次选择。', [history.at(-1).result.id]);
+              step.eventId = choice.id;
+              step.availability = describeAvailability(choice.id, initialAvailability.get(choice.id), availability, history);
+              step.continuity = describeContinuity(history, result);
+              pending.push(step);
+            }
+            currentAvailability = observe();
+            history.push({ result, before, after: branch.fieldState(fields, branchInstance), beforeAvailability, afterAvailability: currentAvailability });
+          }
+          if (history.length !== choices.length || currentAvailability.get(target.id).status === 'blocked') { cleanup(); continue; }
+          const availability = describeAvailability(target.id, initialAvailability.get(target.id), currentAvailability.get(target.id), history);
+          const context = `${eventId(target)}:after:${choices.map(event => event.id).join(':')}`;
+          contexts.add(context);
+          const next = branch.start(context, () => branch.event(target, branchInstance, currentAvailability.get(target.id)));
+          const continuity = describeContinuity(history, next);
+          const resultHandoff = next.resultHandoffs.some(item => history.some(action => action.result.id === item.source.stepId));
+          if (!continuity.fields.length && !resultHandoff && !availabilityChanged(availability) && availability.initial !== 'blocked') { cleanup(); continue; }
+          const labels = choices.map(event => `「选择${event.label}」`).join(' → ');
+          if (history.some(action => action.result.truncated)) { next.truncated = true; next.notes.add('此前操作的分析已截断，当前衔接亦不完整。'); }
+          const step = makeStep(next.id, eventLabel(target), eventTrigger(target), next, `若依次 ${labels}，期间没有其他操作，再「${eventLabel(target)}」。`, [history.at(-1).result.id]);
+          step.eventId = target.id;
+          step.availability = availability;
+          step.continuity = continuity;
+          for (const previous of pending) retain(previous);
+          retain(step);
         }
       }
-      scenarios.push({ id, title: `${entry.label} · ${descriptor.file.path.split('/').slice(-3, -1).join('/')}`, projectId: descriptor.file.projectId, fileId: descriptor.file.id, entryIds: [entry.id], steps, relatedIds: [], kind: 'interaction' });
+      steps[1].notes.push(`操作衔接最多包含 ${CONTINUITY_BUDGET.priorEvents} 次选择；每个入口最多检查 ${CONTINUITY_BUDGET.sequences} 组。本入口已检查 ${continuityCoverage.checked} 组${continuityCoverage.truncated ? '，其余组合未展开' : ''}。`);
+      scenarios.push({ id, title: `${entry.label} · ${descriptor.file.path.split('/').slice(-3, -1).join('/')}`, projectId: descriptor.file.projectId, fileId: descriptor.file.id, entryIds: [entry.id], steps, relatedIds: [], kind: 'interaction', continuityCoverage });
     }
   }
   // Independent API and scheduler entries retain their own trigger identity.
@@ -500,12 +878,13 @@ export function buildScenarios(ctx, options) {
     scenarios.push({ id, title: entry.kind === 'route' ? `${entry.meta.method} ${entry.meta.fullPaths?.[0] || entry.meta.path}` : `${entry.label} · ${ctx.files.find(f => f.id === entry.fileId)?.path}`, projectId: entry.projectId, fileId: entry.fileId, entryIds: [entry.id], steps: [makeStep(result.id, entry.kind === 'route' ? '处理接口请求' : entry.kind === 'event-listener' ? '收到消息后处理' : '按时间与条件触发', entry.kind === 'route' ? 'HTTP 请求' : entry.kind === 'event-listener' ? '消息触发' : '定时触发', result, '保留条件、数据操作和后续调用；独立入口不表示先前操作自动调用它。')], relatedIds: [], kind: entry.kind });
   }
   ctx.scenarios = scenarios;
+  buildResultHandoffs(ctx, results);
   ctx.integrations = [];
   const routeScenes = new Map(scenarios.filter(s => s.kind === 'route').map(s => [s.entryIds[0], s]));
-  for (const scene of scenarios) {
-    const ids = new Set(scene.steps.flatMap(s => s.nodeIds));
-    for (const [routeId, target] of routeScenes) if (target.id !== scene.id && ids.has(routeId)) ctx.integrations.push({ from: scene.id, to: target.id, kind: 'request', label: scene.kind === 'interaction' ? '操作中请求此接口' : '调用接口', nodeIds: [routeId] });
-    for (const target of scenarios.filter(s => ['trigger', 'event-listener'].includes(s.kind))) if (target.id !== scene.id && ids.has(target.entryIds[0])) ctx.integrations.push({ from: scene.id, to: target.id, kind: 'registers', label: '注册后等待独立触发', nodeIds: target.entryIds });
+  for (const scene of scenarios) for (const step of scene.steps) {
+    const ids = new Set(step.nodeIds);
+    for (const [routeId, target] of routeScenes) if (target.id !== scene.id && ids.has(routeId)) ctx.integrations.push({ from: scene.id, fromStepId: step.id, to: target.id, toStepId: target.steps[0]?.id, kind: 'request', label: '此步骤中请求的接口（端点候选）', nodeIds: [routeId] });
+    for (const target of scenarios.filter(s => ['trigger', 'event-listener'].includes(s.kind))) if (target.id !== scene.id && ids.has(target.entryIds[0])) ctx.integrations.push({ from: scene.id, fromStepId: step.id, to: target.id, toStepId: target.steps[0]?.id, kind: 'registers', label: '注册后等待独立触发', nodeIds: target.entryIds });
   }
   const integrationsSeen = new Set();
   for (const scene of scenarios) for (const step of scene.steps) for (const write of step.effects.filter(e => e.write && e.fields.length)) {
@@ -514,9 +893,9 @@ export function buildScenarios(ctx, options) {
       const conflict = write.fields.some(field => read.fields.some(other => field.field === other.field && field.value !== other.value));
       if (!common.length || conflict || scene.id === target.id) continue;
       const key = `${scene.id}:${target.id}:${write.resource}:${JSON.stringify(common)}`;
-      if (integrationsSeen.has(key)) continue;
-      integrationsSeen.add(key);
-      ctx.integrations.push({ from: scene.id, to: target.id, kind: 'state-condition', label: `${write.resource}：写入与扫描条件相容（${common.map(f => `${f.field}=${JSON.stringify(f.value)}`).join('，')}）`, nodeIds: [write.nodeId, read.nodeId], conditions: [...write.conditions, ...read.conditions], caveat: '这是同类对象的状态筛选衔接；还需满足时间/设备等其余条件，不证明同一次运行或自动执行。' });
+      if (integrationsSeen.has(`${key}:${step.id}`)) continue;
+      integrationsSeen.add(`${key}:${step.id}`);
+      ctx.integrations.push({ from: scene.id, fromStepId: step.id, to: target.id, toStepId: target.steps.find(item => item.effects.includes(read))?.id, kind: 'state-condition', label: `${write.resource}：写入与扫描条件相容（${common.map(f => `${f.field}=${JSON.stringify(f.value)}`).join('，')}）`, nodeIds: [write.nodeId, read.nodeId], conditions: [...write.conditions, ...read.conditions], caveat: '这是同类对象的状态筛选衔接；还需满足时间/设备等其余条件，不证明同一次运行或自动执行。' });
     }
   }
   const resources = new Map();

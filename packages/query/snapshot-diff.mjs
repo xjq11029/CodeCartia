@@ -1,4 +1,7 @@
-import { queryImpact } from './impact.mjs';
+import { IMPACT_BUDGET, queryImpact } from './impact.mjs';
+
+// Per side, shared across files; each individual query retains its smaller cap.
+export const SNAPSHOT_IMPACT_BUDGET = Object.freeze({ files: 100, states: 24000, edges: 96000, matches: 80000, depth: 32 });
 
 const fail = (code, message) => { const error = new Error(message); error.code = code; throw error; };
 const canonical = value => JSON.stringify(value, (_, item) => item && !Array.isArray(item) && typeof item === 'object' ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);
@@ -46,6 +49,81 @@ export function querySnapshotFileImpact(beforeIndex, afterIndex, comparison, key
   if (!file) fail('IMPACT_TARGET_NOT_FOUND', '该文件不在本次快照差异中。');
   const query = (index, ref) => ref ? queryImpact(index, { snapshotId: ref.snapshotId, target: { kind: 'file', fileId: ref.fileId } }, budget) : null;
   return { before: query(beforeIndex, file.before), after: query(afterIndex, file.after) };
+}
+
+export async function querySnapshotImpactSummary(beforeIndex, afterIndex, comparison, {
+  budget = SNAPSHOT_IMPACT_BUDGET, signal, onProgress = () => {}, yieldControl = () => new Promise(resolve => setTimeout(resolve, 0))
+} = {}) {
+  if (beforeIndex.snapshotId !== comparison.beforeSnapshotId || afterIndex.snapshotId !== comparison.afterSnapshotId) fail('IMPACT_SNAPSHOT_MISMATCH', '汇总依据不属于选定的两份快照。');
+  for (const key of Object.keys(SNAPSHOT_IMPACT_BUDGET)) if (!Number.isSafeInteger(budget[key]) || budget[key] < 1) fail('INVALID_IMPACT_QUERY', '汇总查询预算必须为正整数。');
+  const changes = [...comparison.files].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0), seen = new Set();
+  // Validate every reference, including files that may later be skipped by a budget.
+  for (const change of changes) {
+    if (seen.has(change.key) || change.key !== JSON.stringify([change.projectId, change.path]) || (!change.before && !change.after)) fail('INVALID_SNAPSHOT_COMPARISON', '变更文件身份重复或无效。');
+    seen.add(change.key);
+    for (const [side, index] of [['before', beforeIndex], ['after', afterIndex]]) {
+      const ref = change[side];
+      if (!ref) continue;
+      const file = index.files.get(ref.fileId);
+      if (ref.snapshotId !== index.snapshotId || !file || file.projectId !== change.projectId || file.path !== change.path) fail('IMPACT_SNAPSHOT_MISMATCH', '变更文件引用与对应侧快照不一致。');
+    }
+  }
+  const checkCancelled = () => {
+    if (signal?.aborted) { const error = new Error('变更影响汇总已取消。'); error.name = 'AbortError'; throw error; }
+  };
+  const result = { beforeSnapshotId: comparison.beforeSnapshotId, afterSnapshotId: comparison.afterSnapshotId,
+    fileCount: changes.length, changeKind: 'potentially-affected', coverage: { complete: false, scope: comparison.coverage.scope,
+      limitations: ['汇总全部变更文件在各侧已记录的潜在影响；同侧步骤去重，每个文件的依据分别保留。',
+        '两侧场景和步骤独立计数，不按相同名称或 ID 推断身份连续、步骤新增删除或业务结果变化。',
+        '汇总与单文件查询均有上限；未查询、查询截断和原分析截断分别保留，显示更多不会继续查询。',
+        '未找到关联步骤、此侧未捕获或无文件变化，都不能证明没有影响；未捕获消费者、失败查询及完整配置依赖仍未覆盖。'] } };
+  checkCancelled();
+  await yieldControl();
+  for (const [side, index] of [['before', beforeIndex], ['after', afterIndex]]) {
+    const usage = { files: 0, states: 0, edges: 0, matches: 0 }, stopped = new Set(), files = [], scenarios = new Map();
+    for (let position = 0; position < changes.length; position++) {
+      checkCancelled();
+      const change = changes[position], ref = change[side];
+      const fileRow = { key: change.key, fileId: ref?.fileId || null, status: ref ? 'not-queried' : 'absent', stepCount: null, queryExecution: null };
+      files.push(fileRow);
+      let queried = false;
+      if (ref) {
+        const exhausted = Object.keys(usage).filter(key => usage[key] >= budget[key]);
+        if (exhausted.length) exhausted.forEach(key => stopped.add(key));
+        else {
+          const remaining = Object.fromEntries(Object.keys(IMPACT_BUDGET).map(key => [key, Math.min(IMPACT_BUDGET[key], key === 'depth' ? budget.depth : budget[key] - usage[key])]));
+          const impact = queryImpact(index, { snapshotId: index.snapshotId, target: { kind: 'file', fileId: ref.fileId } }, remaining);
+          queried = true; usage.files++;
+          for (const key of ['states', 'edges', 'matches']) usage[key] += impact.queryExecution.usage[key];
+          impact.queryExecution.stoppedBy.forEach(key => stopped.add(key));
+          Object.assign(fileRow, { status: impact.queryExecution.complete ? 'complete' : 'partial', stepCount: impact.steps.length, queryExecution: impact.queryExecution });
+          for (const hit of impact.steps) {
+            if (!scenarios.has(hit.scenarioId)) scenarios.set(hit.scenarioId, { scenarioId: hit.scenarioId, projectId: hit.projectId, changeKeys: new Set(), steps: new Map() });
+            const scenario = scenarios.get(hit.scenarioId); scenario.changeKeys.add(change.key);
+            if (!scenario.steps.has(hit.stepId)) scenario.steps.set(hit.stepId, { stepId: hit.stepId, analysisTruncated: hit.analysisTruncated, contributions: [] });
+            scenario.steps.get(hit.stepId).contributions.push({ key: change.key, fileId: ref.fileId, queryComplete: impact.queryExecution.complete, matchedNodeIds: hit.matchedNodeIds, reasons: hit.reasons });
+          }
+        }
+      }
+      if (queried || position === changes.length - 1 || (position + 1) % 20 === 0) {
+        onProgress({ side, processedFiles: position + 1, totalFiles: changes.length });
+        await yieldControl();
+      }
+    }
+    const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+    const groups = [...scenarios.values()].sort((a, b) => order(a.scenarioId, b.scenarioId)).map(scenario => ({
+      scenarioId: scenario.scenarioId, projectId: scenario.projectId, changeKeys: [...scenario.changeKeys],
+      steps: [...scenario.steps.values()].sort((a, b) => order(a.stepId, b.stepId))
+    }));
+    const count = status => files.filter(file => file.status === status).length;
+    result[side] = { snapshotId: index.snapshotId, files, scenarios: groups,
+      summary: { scenarioCount: groups.length, stepCount: groups.reduce((sum, group) => sum + group.steps.length, 0),
+        capturedFiles: files.length - count('absent'), queriedFiles: usage.files, completedFiles: count('complete'), partialFiles: count('partial'), unqueriedFiles: count('not-queried'), absentFiles: count('absent'),
+        analysisTruncatedSteps: groups.reduce((sum, group) => sum + group.steps.filter(step => step.analysisTruncated).length, 0) },
+      queryExecution: { complete: stopped.size === 0, stoppedBy: [...stopped].sort(), budget: { ...budget }, usage } };
+  }
+  checkCancelled();
+  return result;
 }
 
 // Linear prefix/suffix scan. A bounded excerpt, not a minimal edit script.

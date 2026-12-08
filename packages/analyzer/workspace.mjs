@@ -2,10 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import ts from 'typescript';
+import { SOURCE_EXTENSIONS as extensions, SOURCE_FILE_BYTES, SOURCE_FILE_LIMIT, excludeSourceEntry, includeSourceFile } from './source-policy.mjs';
 
 export const hash = value => crypto.createHash('sha256').update(value).digest('hex');
-const excluded = new Set(['node_modules', '.git', '.pnpm-store', '.codecartia', 'dist', 'coverage', 'output', 'artifacts', 'deploy', 'public', '.screenshots', 'vendor', '__pycache__']);
-const extensions = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts', '.vue'];
 export async function loadWorkspace(options) {
   if (!options.projects?.length) throw new Error('请至少使用一个 --project 指定源码工程。');
   const files = [], projects = [], diagnostics = [];
@@ -19,13 +18,13 @@ export async function loadWorkspace(options) {
     const visit = async directory => {
       const entries = (await fs.readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name, 'en'));
       for (const item of entries) {
-        if (item.isSymbolicLink() || item.name.startsWith('.') || excluded.has(item.name)) continue;
+        if (item.isSymbolicLink() || excludeSourceEntry(item.name)) continue;
         const absolute = path.join(directory, item.name), relative = path.relative(root, absolute).replaceAll('\\', '/');
         if (item.isDirectory()) { await visit(absolute); continue; }
-        if (!extensions.includes(path.extname(item.name)) && !['package.json', 'tsconfig.json', 'jsconfig.json'].includes(item.name) && !relative.startsWith('bin/')) continue;
-        if (files.length >= 6000) throw new Error('输入超过 6000 个文件；请缩小工程范围。');
+        if (!includeSourceFile(relative)) continue;
+        if (files.length >= SOURCE_FILE_LIMIT) throw new Error('输入超过 6000 个文件；请缩小工程范围。');
         const stat = await fs.stat(absolute);
-        if (stat.size > 1024 * 1024) { diagnostics.push({ code: 'FILE_BUDGET', message: `跳过超过 1 MiB 的文件：${name}/${relative}` }); continue; }
+        if (stat.size > SOURCE_FILE_BYTES) { diagnostics.push({ code: 'FILE_BUDGET', message: `跳过超过 1 MiB 的文件：${name}/${relative}` }); continue; }
         const text = await fs.readFile(absolute, 'utf8');
         if (text.includes('\0')) continue;
         files.push({ id: `${id}/${relative}`, projectId: id, path: relative, hash: hash(text), text });

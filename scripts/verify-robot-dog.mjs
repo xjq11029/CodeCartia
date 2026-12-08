@@ -79,6 +79,80 @@ check('选定任务链没有预算截断且证据位置有效', () => {
     }
   }
 });
+check('业务页的校验、写入、关闭与失败结果均有当前步骤源码依据', () => {
+  const step = create.steps.find(s => s.label === '保存' && !s.alternativeOf);
+  assert.ok(step.business, '需要使用当前分析器重新生成报告');
+  for (const kind of ['validation', 'write', 'close', 'response']) assert.ok(step.business.items.some(item => item.kind === kind), kind);
+  assert.ok(step.business.items.some(item => item.kind === 'stop' && item.conditions.includes('表单校验未通过')));
+  assert.ok(!step.business.items.some(item => item.kind === 'write' && item.conditions.includes('表单校验未通过')));
+  assert.ok(step.business.items.some(item => item.branch === 'exception' && item.kind === 'notice'));
+  for (const item of step.business.items) assert.ok(item.nodeIds.every(id => nodes.has(id)));
+});
+check('模板字段衔接进入独立保存上下文，取消不串入保存', () => {
+  const selected = create.steps.find(s => s.label === '选择任务模板');
+  const base = create.steps.find(s => s.label === '保存' && !s.alternativeOf);
+  const continued = create.steps.find(s => s.alternativeOf === base.id && s.continuity?.previousStepId === selected.id);
+  assert.ok(continued);
+  for (const label of ['任务类型', '优先级', '执行条件']) assert.ok(continued.continuity.fields.some(field => field.label === label));
+  for (const field of continued.continuity.fields) assert.ok(field.nodeIds.length && field.nodeIds.every(id => selected.nodeIds.includes(id)));
+  assert.deepEqual(requests(continued), ['/tasks/add', '/tasks/list']);
+  assert.ok(!create.steps.some(s => s.label === '取消' && s.alternativeOf));
+});
+check('重复选择模板保留两次上下文和逐字段来源，新增编辑仍各用自身回调', () => {
+  for (const [scene, endpoint] of [[create, '/tasks/add'], [edit, '/tasks/update']]) {
+    const step = scene.steps.find(step => step.label === '保存' && step.continuity?.previousStepIds?.length === 2 && step.continuity.previousStepIds.every(id => scene.steps.find(item => item.id === id)?.label === '选择任务模板'));
+    assert.ok(step, '需要用支持多次操作衔接的分析器重新生成报告');
+    assert.notEqual(...step.continuity.previousStepIds);
+    assert.deepEqual(requests(step), [endpoint, '/tasks/list']);
+    for (const field of step.continuity.fields) for (const change of field.history) {
+      const source = scene.steps.find(item => item.id === change.stepId);
+      assert.ok(source && change.nodeIds.length && change.nodeIds.every(id => source.nodeIds.includes(id)));
+    }
+    assert.equal(scene.continuityCoverage.complete, false);
+  }
+});
+check('业务后续衔接精确指向保存与调度步骤', () => {
+  const edge = report.integrations.find(edge => edge.from === create.id && edge.kind === 'state-condition' && edge.fromStepId);
+  assert.equal(create.steps.find(step => step.id === edge.fromStepId)?.label, '保存');
+  const target = report.scenarios.find(scene => scene.id === edge.to);
+  assert.ok(target.steps.some(step => step.id === edge.toStepId));
+});
+check('保存的结果分支区分候选 HTTP 返回与校验早退', () => {
+  const step = create.steps.find(s => s.label === '保存' && !s.alternativeOf);
+  assert.ok(step.business.paths, '需要用支持结果分支的分析器重新分析');
+  const items = new Map(step.business.items.map(item => [item.id, item]));
+  const rejected = step.business.paths.find(item => item.outcome === 'rejected' && item.conditions.includes('表单校验未通过'));
+  assert.ok(rejected);
+  assert.ok(!rejected.itemIds.some(id => items.get(id).kind === 'write'));
+  assert.ok(step.business.paths.some(item => item.outcome === 'success' && item.resolution === 'candidate' && items.get(item.terminalItemId).kind === 'response'));
+  assert.equal(step.business.pathCoverage.truncated, false);
+});
+check('全报告的结果、作用与函数引用属于同一步骤', () => {
+  for (const scene of report.scenarios) for (const step of scene.steps) {
+    const items = new Map(step.business.items.map(item => [item.id, item]));
+    for (const result of step.business.paths) {
+      assert.ok(items.has(result.terminalItemId));
+      assert.ok(result.itemIds.every(id => items.has(id)));
+      assert.ok(result.nodeIds.every(id => step.nodeIds.includes(id)));
+      if (result.scopeNodeId) assert.ok(step.nodeIds.includes(result.scopeNodeId));
+    }
+  }
+});
+check('操作可用条件与状态变化均定位同快照的准确步骤', () => {
+  const steps = new Map(report.scenarios.flatMap(scene => scene.steps.map(step => [step.id, step])));
+  const available = [...steps.values()].filter(step => step.availability);
+  assert.ok(available.length, '需要使用支持操作可用条件的分析器重新分析');
+  for (const step of available) {
+    assert.notEqual(step.availability.status, 'blocked');
+    if (step.availability.initial === 'blocked') assert.ok(step.continuity?.previousStepIds.length);
+    for (const check of step.availability.checks) {
+      assert.ok(nodes.has(check.nodeId) && step.nodeIds.includes(check.nodeId));
+      for (const change of check.history) assert.ok(change.nodeIds.length && change.nodeIds.every(id => steps.get(change.stepId)?.nodeIds.includes(id)));
+    }
+  }
+  assert.ok(create.steps.find(step => step.label === '保存').availability.checks.length);
+  assert.ok(!view.steps.some(step => step.label === '保存' || step.label === '选择任务模板'));
+});
 for (const file of report.files) {
   const project = report.projects.find(p => p.id === file.projectId);
   assert.equal(hash(await fs.readFile(path.join(project.root, file.path), 'utf8')), file.hash, `源码变化需重新分析：${file.path}`);

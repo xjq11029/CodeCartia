@@ -10,25 +10,65 @@ export type Edge = {
   evidence: Evidence[]; condition?: string; resolution: 'static' | 'candidate'; contextId?: string;
 };
 export type SourceFile = { id: string; projectId: string; path: string; hash: string; text: string };
-export type TraceItem = { nodeId: string; depth: number; conditions: string[]; binding?: string; role?: string };
+export type Invocation = { frameId?: string; framePath?: string[]; scopeNodeId?: string };
+export type TraceItem = Invocation & { nodeId: string; depth: number; conditions: string[]; binding?: string; role?: string; value?: string };
+export type BusinessOutcome = 'success' | 'rejected' | 'waiting' | 'exception' | 'returned' | 'unknown';
+export type BusinessItem = Invocation & { id?: string; kind: string; label: string; detail?: string; nodeIds: string[]; conditions: string[]; values?: { field: string; value: string }[]; resolution?: 'static' | 'candidate'; order: number; branch: 'conditional' | 'exception'; status?: number; outcome?: BusinessOutcome; outcomeDetail?: string };
+export type BusinessPath = { id: string; outcome: BusinessOutcome; label: string; conditions: string[]; terminalItemId: string; itemIds: string[]; nodeIds: string[]; scopeNodeId?: string; resolution?: 'static' | 'candidate'; detail?: string; truncated: boolean };
 export type Effect = { nodeId: string; resource: string; projectId: string; operation: string; write: boolean; fields: { field: string; value: unknown }[]; conditions: string[] };
-export type Step = { id: string; label: string; description: string; trigger: string; nodeIds: string[]; conditions: string[]; trace: TraceItem[]; effects: Effect[]; notes: string[]; after: string[]; truncated: boolean };
-export type Scenario = { id: string; title: string; projectId: string; fileId: string; entryIds: string[]; steps: Step[]; relatedIds: string[]; kind: 'interaction' | 'route' | 'trigger' | 'event-listener' };
-export type Integration = { from: string; to: string; kind: 'request' | 'registers' | 'state-condition'; label: string; nodeIds: string[]; conditions?: string[]; caveat?: string };
+export type FieldHistory = { stepId: string; nodeIds: string[]; before: string; value: string; conditional: boolean; readsPrevious: boolean };
+export type AvailabilityStatus = 'available' | 'blocked' | 'unknown';
+export type AvailabilityCheckStatus = 'satisfied' | 'blocked' | 'unknown';
+export type EventAvailability = { initial: AvailabilityStatus; status: AvailabilityStatus; complete: false;
+  checks: { kind: 'visible' | 'enabled' | 'container-open'; expression: string; nodeId: string; value: string; status: AvailabilityCheckStatus;
+    history: { stepId: string; nodeIds: string[]; before: string; value: string; beforeStatus: AvailabilityCheckStatus; status: AvailabilityCheckStatus; conditional: boolean }[] }[] };
+export type ResultHandoffCoverage = { complete: false; truncated: boolean; budget: { origins: number; depth: number; values: number; fields: number; transfers: number } };
+export type ResultHandoffEndpoint = { scenarioId: string; stepId: string; requestNodeId: string; requestNumber: number; routeId?: string; routeScenarioId?: string; routeStepId?: string; conditions: string[] };
+/** Identity is a result occurrence in one analysis context, never a database primary key. */
+export type ResultHandoff = { id: string; source: ResultHandoffEndpoint & { id: string; responseNodeId: string; status?: number }; target: ResultHandoffEndpoint;
+  fields: { sourcePath: string[]; targetPath: string[]; value: string; conditional: boolean }[];
+  resolution: 'candidate'; complete: false; truncated: boolean; caveat: string };
+export type Step = { id: string; label: string; description: string; trigger: string; nodeIds: string[]; conditions: string[]; trace: TraceItem[]; effects: Effect[]; notes: string[]; after: string[]; truncated: boolean;
+  eventId?: string; availability?: EventAvailability;
+  resultHandoffCoverage?: ResultHandoffCoverage;
+  /** Optional in historical preview reports. Alternatives remain distinct query contexts. */
+  business?: { items: BusinessItem[]; summary: string; complete: false; paths?: BusinessPath[];
+    pathCoverage?: { complete: false; truncated: boolean; budget: { paths: number; itemsPerPath: number; checks: number }; checks: number } }; alternativeOf?: string;
+  continuity?: { previousStepId: string; previousStepIds?: string[]; fields: { fieldId: string; label: string; value: string; nodeIds: string[]; sourceStepIds?: string[]; history?: FieldHistory[] }[]; complete: false };
+};
+export type Scenario = { id: string; title: string; projectId: string; fileId: string; entryIds: string[]; steps: Step[]; relatedIds: string[]; kind: 'interaction' | 'route' | 'trigger' | 'event-listener';
+  continuityCoverage?: { complete: false; budget: { priorEvents: number; sequences: number }; checked: number; truncated: boolean } };
+export type Integration = { from: string; to: string; fromStepId?: string; toStepId?: string; kind: 'request' | 'registers' | 'state-condition'; label: string; nodeIds: string[]; conditions?: string[]; caveat?: string };
 export type Report = {
   schemaVersion: 'codecartia-preview/1'; snapshotId: string; createdAt: string; origin: 'static';
   /** Optional for older preview reports; comparison must label missing scope as unknown. */
   comparisonScope?: { analyzerVersion: string; entries: string[]; connections: string[]; apiPrefix: string };
+  /** Missing on older reports: freshness must retain unknown scan scope. */
+  sourceScanVersion?: string;
   projects: { id: string; name: string; root: string; frameworks: Record<string,string> }[];
   files: SourceFile[]; nodes: Node[]; edges: Edge[]; scenarios: Scenario[]; integrations: Integration[];
+  resultHandoffs?: ResultHandoff[];
   resources: { resource: string; projectId: string; readers: { scenarioId: string; nodeIds: string[] }[]; writers: { scenarioId: string; nodeIds: string[] }[] }[];
   connections: { from: string; to: string; basePath: string }[];
   diagnostics: { code: string; message: string; fileId?: string; line?: number }[];
   coverage: { complete: false; supported: string[]; limitations: string[]; files: number; durationMs: number };
 };
 
+/** One read-only observation of registered roots, never a replacement analysis report. */
+export type SourceFreshness = {
+  snapshotId: string; startedAt: string; checkedAt: string;
+  scope: 'matched' | 'unknown'; status: 'changed' | 'unchanged' | 'unknown';
+  files: { projectId: string; path: string; fileId: string | null; snapshotHash: string | null; diskHash: string | null;
+    status: 'added' | 'modified' | 'deleted' | 'unchanged' | 'unknown'; reason: string | null }[];
+  summary: { added: number; modified: number; deleted: number; unchanged: number; unknown: number };
+  issues: { projectId: string; path: string; reason: string }[];
+  checkExecution: { complete: boolean; budget: { files: number; entries: number; bytes: number; depth: number; durationMs: number };
+    usage: { files: number; entries: number; bytes: number; durationMs: number }; stoppedBy: ('files' | 'entries' | 'bytes' | 'depth' | 'durationMs')[] };
+  limitations: string[];
+};
+
 /** Read-only query projection; does not change the preview report schema. */
-export type ImpactTarget = { kind: 'node'; nodeId: string } | { kind: 'file'; fileId: string } | { kind: 'line'; fileId: string; line: number };
+export type ImpactTarget = { kind: 'node'; nodeId: string } | { kind: 'file'; fileId: string } | { kind: 'line'; fileId: string; line: number } | { kind: 'lines'; fileId: string; lines: number[] };
 export type ImpactProof = { nodeId: string; seedNodeId: string; nodeIds: string[]; edgeIds: string[]; contextId: string | null; candidate: boolean; conditions: string[] };
 export type ImpactResult = {
   snapshotId: string; target: ImpactTarget; mode: 'recorded-dependencies'; changeKind: 'potentially-affected'; seedCount: number;
@@ -56,6 +96,56 @@ export type SnapshotComparison = {
   coverage: { complete: false; diffEnumeration: 'captured-files'; scope: 'matched' | 'unknown'; limitations: string[] };
 };
 export type SnapshotFileImpact = { before: ImpactResult | null; after: ImpactResult | null };
+
+/** Exact captured line text/terminators. Line alignment is not symbol identity mapping. */
+export type SourceDiffLine = { line: number; text: string; ending: 'lf' | 'crlf' | 'none' };
+export type SourceLineDiff = {
+  summary: { added: number; removed: number; unchanged: number } | null;
+  hunks: { before: { startLine: number; endLine: number } | null; after: { startLine: number; endLine: number } | null;
+    rows: { kind: 'equal' | 'change'; before: SourceDiffLine | null; after: SourceDiffLine | null }[] }[];
+  collapsedEqualLines: number | null;
+  queryExecution: { complete: boolean; stoppedBy: ('characters' | 'lines' | 'work' | 'traceCells')[];
+    budget: { characters: number; lines: number; work: number; traceCells: number };
+    usage: { characters: number; lines: number; work: number; traceCells: number } };
+};
+
+/** Each side deduplicates its own scenarios/steps; no cross-snapshot identity mapping. */
+export type SnapshotImpactSide = {
+  snapshotId: string;
+  files: { key: string; fileId: string | null; status: 'absent' | 'not-queried' | 'complete' | 'partial'; stepCount: number | null; queryExecution: ImpactResult['queryExecution'] | null }[];
+  scenarios: { scenarioId: string; projectId: string; changeKeys: string[]; steps: {
+    stepId: string; analysisTruncated: boolean;
+    contributions: { key: string; fileId: string; queryComplete: boolean; matchedNodeIds: string[]; reasons: ImpactResult['steps'][number]['reasons'] }[];
+  }[] }[];
+  summary: { scenarioCount: number; stepCount: number; capturedFiles: number; queriedFiles: number; completedFiles: number; partialFiles: number; unqueriedFiles: number; absentFiles: number; analysisTruncatedSteps: number };
+  queryExecution: { complete: boolean; stoppedBy: ('files' | 'states' | 'edges' | 'matches' | 'depth')[]; budget: ImpactResult['queryExecution']['budget'] & { files: number }; usage: ImpactResult['queryExecution']['usage'] & { files: number } };
+};
+export type SnapshotImpactSummary = {
+  beforeSnapshotId: string; afterSnapshotId: string; fileCount: number; changeKind: 'potentially-affected';
+  before: SnapshotImpactSide; after: SnapshotImpactSide;
+  coverage: { complete: false; scope: 'matched' | 'unknown'; limitations: string[] };
+};
+
+/** Portable export of an accepted summary; source excerpts are bounded independently. */
+export type ImpactExportExcerpt = {
+  fileId: string; line: number; endLine: number;
+  lines: (SourceDiffLine & { clipped: boolean })[];
+  limitedBy: ('unavailable' | 'lines' | 'line-characters' | 'excerpt-budget')[];
+};
+export type SnapshotImpactExport = {
+  schemaVersion: 'codecartia-impact-export/1'; generatedAt: string; changeKind: 'potentially-affected'; scope: 'all-comparison-files';
+  comparison: SnapshotComparison; impact: SnapshotImpactSummary; limitations: string[];
+  evidencePolicy: { characters: number; excerptLines: number; lineCharacters: number; excerptCharacters: number; excerptCharactersUsed: number; limitedExcerpts: number };
+  snapshots: Record<'before' | 'after', {
+    snapshotId: string; createdAt: string | null; schemaVersion: Report['schemaVersion']; origin: 'static';
+    comparisonScope: Report['comparisonScope'] | null; projects: Report['projects']; analysisCoverage: Report['coverage'] | null; diagnostics: Report['diagnostics'];
+    files: (Omit<SourceFile, 'text' | 'hash'> & { hash: string | null })[];
+    nodes: (Pick<Node, 'id' | 'kind' | 'label' | 'projectId' | 'fileId' | 'line' | 'endLine'> & { detail: string; conditions: string[]; excerpt: ImpactExportExcerpt })[];
+    edges: (Omit<Edge, 'evidence' | 'condition' | 'contextId'> & { evidence: ImpactExportExcerpt[]; condition: string | null; contextId: string | null })[];
+    scenarios: { id: string; title: string; projectId: string; kind: Scenario['kind'] | null; steps: Pick<Step, 'id' | 'label' | 'description' | 'trigger' | 'conditions' | 'notes'>[] }[];
+  }>;
+};
+export type ImpactExportFile = { filename: string; mimeType: string; text: string };
 
 /** Shared extraction protocol. Parser modules export extract(ctx), synchronous.
  * ctx.files: SourceFile[], ctx.ts: trusted TypeScript library.

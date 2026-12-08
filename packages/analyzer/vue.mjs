@@ -21,24 +21,49 @@ export function extractVue(ctx) {
       ctx.addEdge(page.id, fact.id, 'contains', '页面声明', [{ fileId: file.id, line, endLine }]);
       return fact;
     }
-    function visit(node, conditions = [], fieldLabel = '', containerId, disabled = []) {
-      if (node.type !== 1) { for (const child of node.children || []) visit(child, conditions, fieldLabel, containerId, disabled); return; }
+    function visitChildren(node, conditions, fieldLabel, containerId, disabled, guardSources) {
+      let branches = [];
+      for (const child of node.children || []) {
+        if (child.type === 5) { descriptor.bindings.push(add(child, 'render-binding', child.content.content, { expression: child.content.content, containerId }, conditions)); branches = []; continue; }
+        const branch = child.props?.find(prop => prop.type === 7 && ['if', 'else-if', 'else'].includes(prop.name));
+        const guards = branch && branch.name !== 'if' ? branches.map(source => ({ ...source, expression: `!(${source.expression})` })) : [];
+        const source = visit(child, [...conditions, ...guards.map(guard => guard.expression)], fieldLabel, containerId, disabled, [...guardSources, ...guards]);
+        if (branch?.name === 'if') branches = source ? [source] : [];
+        else if (branch?.name === 'else-if' && source) branches.push(source);
+        else if (branch?.name === 'else' || child.type === 1 || (child.type === 2 && child.content.trim())) branches = [];
+      }
+    }
+    function visit(node, conditions = [], fieldLabel = '', containerId, disabled = [], guardSources = []) {
+      if (node.type !== 1) { visitChildren(node, conditions, fieldLabel, containerId, disabled, guardSources); return; }
       const attrs = {}, props = {}, events = [];
-      let model, ownLabel = fieldLabel;
+      let model, ownLabel = fieldLabel, branchSource;
+      const guard = (prop, kind, expression) => {
+        const fact = add(prop, 'condition', `${kind === 'enabled' ? '禁用' : '显示'}条件：${expression}`, { expression, templateGuard: kind }, conditions);
+        const source = { kind, expression, nodeId: fact.id };
+        guardSources = [...guardSources, source]; return source;
+      };
       for (const prop of node.props) {
-        if (prop.type === 6) attrs[prop.name] = prop.value?.content ?? '';
+        if (prop.type === 6) {
+          attrs[prop.name] = prop.value?.content ?? '';
+          if (prop.name === 'disabled') { disabled = [...disabled, 'true']; guard(prop, 'enabled', 'true'); }
+        }
         if (prop.type === 7) {
           const name = prop.arg?.content;
-          if (['if', 'else-if', 'show'].includes(prop.name)) conditions = [...conditions, prop.exp?.content || prop.name];
+          if (['if', 'else-if', 'show'].includes(prop.name)) {
+            const expression = prop.exp?.content || prop.name;
+            const source = guard(prop, 'visible', expression);
+            if (prop.name !== 'show') branchSource = source;
+            conditions = [...conditions, expression];
+          }
           if (prop.name === 'for') conditions = [...conditions, `重复项：${prop.exp?.content}`];
           if (prop.name === 'bind' && name) props[camel(name)] = prop.exp?.content;
-          if (prop.name === 'bind' && name === 'disabled') disabled = [...disabled, prop.exp?.content || 'true'];
+          if (prop.name === 'bind' && name === 'disabled') { const expression = prop.exp?.content || 'true'; disabled = [...disabled, expression]; guard(prop, 'enabled', expression); }
           if (prop.name === 'on' && name) events.push({ event: name, expression: prop.exp?.content || '' });
           if (prop.name === 'model') model = prop.exp?.content;
         }
       }
       ownLabel = attrs.label || fieldLabel;
-      const local = { tag: node.tag, attrs, props, model, containerId, disabled };
+      const local = { tag: node.tag, attrs, props, model, containerId, disabled, guardSources };
       if (['el-dialog', 'el-drawer', 'dialog'].includes(node.tag)) {
         const fact = add(node, 'ui-container', attrs.title || props.title || node.tag, local, conditions);
         descriptor.containers.push(fact); containerId = fact.id; local.containerId = containerId;
@@ -54,10 +79,8 @@ export function extractVue(ctx) {
         descriptor.events.push(add(node, 'ui-event', label, { ...local, ...event, handler: event.expression, containerId }, conditions));
       }
       for (const [name, expression] of Object.entries(props)) if (['data', 'visible', 'disabled'].includes(name)) descriptor.bindings.push(add(node, 'render-binding', `${node.tag}.${name} ← ${expression}`, { ...local, name, expression }, conditions));
-      for (const child of node.children || []) {
-        if (child.type === 5) descriptor.bindings.push(add(child, 'render-binding', child.content.content, { expression: child.content.content, containerId }, conditions));
-        else visit(child, conditions, ownLabel, containerId, disabled);
-      }
+      visitChildren(node, conditions, ownLabel, containerId, disabled, guardSources);
+      return branchSource;
     }
     visit(template.ast);
     ctx.vue.set(file.id, descriptor);

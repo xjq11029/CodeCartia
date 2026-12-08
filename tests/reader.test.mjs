@@ -119,5 +119,13 @@ test('local reader serves one snapshot, blocks foreign origins and retains previ
     assert.equal(module.status, 200);
     assert.ok(module.headers.get('content-type').startsWith('text/javascript'));
     assert.ok((await module.text()).includes('export function queryImpact'));
+    const continuity = await fetch(`${base}/continuity.js`);
+    assert.equal(continuity.status, 200);
+    assert.ok(continuity.headers.get('content-type').startsWith('text/javascript'));
+    assert.ok((await continuity.text()).includes('export function businessContinuity'));
+    const handoffs = await fetch(`${base}/handoffs.js`);
+    assert.equal(handoffs.status, 200);
+    assert.ok(handoffs.headers.get('content-type').startsWith('text/javascript'));
+    assert.ok((await handoffs.text()).includes('export function resultHandoffsView'));
   } finally { await reader.close(); }
 });

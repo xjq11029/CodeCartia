@@ -6,7 +6,7 @@ import os from 'node:os';
 import http from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createSnapshotStore } from '../packages/snapshots/store.mjs';
-import { compareSnapshots, querySnapshotFileImpact, sourceChangePreview } from '../packages/query/snapshot-diff.mjs';
+import { compareSnapshots, querySnapshotFileImpact, querySnapshotImpactSummary, sourceChangePreview } from '../packages/query/snapshot-diff.mjs';
 import { createImpactIndex } from '../packages/query/impact.mjs';
 import { createReaderServer } from '../apps/server/index.mjs';
 import { analyze } from '../packages/analyzer/index.mjs';
@@ -145,7 +145,7 @@ test('reader exposes registered historical snapshots and publishes only after su
     assert.equal((await fetch(`${base}/api/report?snapshotId=`)).status, 400);
     assert.equal((await fetch(`${base}/api/report?snapshotId=old&snapshotId=new`)).status, 400);
     assert.equal((await fetch(`${base}/api/snapshots`, { headers: { Origin: 'https://elsewhere.example' } })).status, 403);
-    for (const asset of ['comparison.js', 'snapshot-diff.mjs']) assert.equal((await fetch(`${base}/${asset}`)).status, 200);
+    for (const asset of ['comparison.js', 'snapshot-diff.mjs', 'source-diff.mjs', 'impact-export.mjs']) assert.equal((await fetch(`${base}/${asset}`)).status, 200);
     failSaving = true; assert.equal((await start()).status, 202); resolveAnalysis(report('failed'));
     assert.match((await waitIdle(base)).error, /disk unavailable/);
     assert.equal((await (await fetch(`${base}/api/report`)).json()).snapshotId, 'new');
@@ -169,6 +169,12 @@ test('real analyzer comparison finds newly added route consumers and excludes no
     const result = querySnapshotFileImpact(createImpactIndex(before), createImpactIndex(after), diff, diff.files[0].key);
     assert.equal(result.before.steps.length, 0);
     assert.ok(result.after.steps.some(row => after.scenarios.find(s => s.id === row.scenarioId)?.title.includes('/new')));
+    const summary = await querySnapshotImpactSummary(createImpactIndex(before), createImpactIndex(after), diff);
+    assert.equal(summary.before.summary.stepCount, 0);
+    const newRoute = summary.after.scenarios.find(row => after.scenarios.find(s => s.id === row.scenarioId)?.title.includes('/new'));
+    assert.ok(newRoute);
+    assert.deepEqual(newRoute.changeKeys.sort(), diff.files.map(row => row.key).sort());
+    assert.ok(newRoute.steps.some(step => step.contributions.length === 2), 'both the modified model and added consumer contribute to one step');
     const changedScope = await analyze({ projects: [root], apiPrefix: '/changed' });
     assert.throws(() => compareSnapshots(after, changedScope), { code: 'IMPACT_CONTEXT_MISMATCH' });
   } finally { await fs.rm(root, { recursive: true, force: true }); }
