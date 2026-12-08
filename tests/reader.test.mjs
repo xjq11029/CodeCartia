@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { analyze } from '../packages/analyzer/index.mjs';
 import { createReaderServer } from '../apps/server/index.mjs';
+import { createImpactIndex, queryImpact } from '../packages/query/impact.mjs';
 
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codecartia-reader-'));
@@ -73,6 +74,13 @@ test('real Vue structure connects initialization, isolated callbacks, local edit
     }
     const createRequest = report.nodes.find(n => n.kind === 'http-request' && n.meta.path === '/items/add');
     assert.ok(report.edges.some(e => e.from === createRequest.id && e.kind === 'http-match' && e.resolution === 'candidate'));
+    const impact = queryImpact(createImpactIndex(report), { snapshotId: report.snapshotId, target: { kind: 'node', nodeId: createRequest.id } });
+    assert.ok(impact.steps.some(row => row.scenarioId === create.id && row.stepId === create.steps.find(s => s.label === '保存').id));
+    assert.ok(!impact.steps.some(row => [edit.id, view.id].includes(row.scenarioId)), 'create API binding must not leak into edit or view');
+    const write = report.nodes.find(n => n.kind === 'storage' && n.meta.operation === 'create');
+    const storageImpact = queryImpact(createImpactIndex(report), { snapshotId: report.snapshotId, target: { kind: 'node', nodeId: write.id } });
+    assert.ok(storageImpact.steps.find(row => row.scenarioId === create.id).reasons.some(reason => reason.candidate), 'HTTP-dependent proof retains its candidate boundary');
+    assert.equal(storageImpact.queryExecution.complete, true);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
@@ -107,5 +115,9 @@ test('local reader serves one snapshot, blocks foreign origins and retains previ
     assert.equal(status.snapshotId, 's1'); assert.equal(status.error, 'analysis failed');
     assert.equal((await fetch(`${base}/../../package.json`)).status, 404);
     assert.ok((await (await fetch(base)).text()).includes('/app.js'));
+    const module = await fetch(`${base}/impact.mjs`);
+    assert.equal(module.status, 200);
+    assert.ok(module.headers.get('content-type').startsWith('text/javascript'));
+    assert.ok((await module.text()).includes('export function queryImpact'));
   } finally { await reader.close(); }
 });

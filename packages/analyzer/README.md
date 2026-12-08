@@ -27,4 +27,6 @@
 
 `sourceOwnerId` 关联作用事实所在函数；组件记录 `componentFileId/props/ref`，字段记录 `model/label/disabled`，事件记录 `expression/event/containerId`，显示绑定记录 `expression`，路由记录 `fullPaths`。步骤包含 `trace`（事实、深度、参数和条件）、`effects`（资源/操作/已知字段）、`notes/after/truncated`。集成边包含类型、两端场景、底层事实与限制；`resources` 保留所有已识别读写场景。
 
+报告新增可选 `comparisonScope`：当前静态分析版本、规范化入口列表、连接配置及 API 前缀，用于两快照对照的范围核验；端口和输出位置不属于分析范围。历史报告没有该字段时保留未知状态。分析行为或提取规则变更时须同步维护 `analyzerVersion`，不能以相同版本掩盖语义差异。
+
 运行入口见[根 README](../../README.md)。根目录 `pnpm test` 验证独立合成输入；`pnpm verify:robot-dog` 只检查已有真实工程报告，独立预期不作为分析器输入。

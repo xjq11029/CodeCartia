@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { analyze } from '../../packages/analyzer/index.mjs';
 import { createReaderServer } from '../server/index.mjs';
+import { createSnapshotStore } from '../../packages/snapshots/store.mjs';
 
 export async function parseArgs(args) {
   const options = { projects: [], connections: [], entries: [], apiPrefix: '', port: 4173, out: '.codecartia/report.json' };
@@ -29,11 +30,9 @@ export async function parseArgs(args) {
   return { command, options };
 }
 export async function saveReport(report, options) {
-  const target = path.resolve(options.out); await fs.mkdir(path.dirname(target), { recursive: true });
-  const temporary = `${target}.${process.pid}.tmp`;
-  await fs.writeFile(temporary, JSON.stringify(report), 'utf8'); await fs.rename(temporary, target);
   await fs.mkdir('.codecartia', { recursive: true });
   await fs.writeFile('.codecartia/workspace.json', JSON.stringify({ ...options, projects: options.projects.map(p => path.resolve(p)) }, null, 2));
+  await createSnapshotStore(options.out).save(report);
 }
 async function main() {
   const { command, options } = await parseArgs(process.argv.slice(2));
@@ -43,7 +42,7 @@ async function main() {
   const report = await analyze(options); await saveReport(report, options);
   console.log(`分析完成：${report.files.length} 个文件，${report.nodes.length} 个事实，${report.scenarios.length} 个场景；报告 ${path.resolve(options.out)}`);
   if (command === 'serve') {
-    const reader = await createReaderServer({ report, options, analyze, saveReport });
+    const reader = await createReaderServer({ report, options, analyze, saveReport, snapshotStore: createSnapshotStore(options.out) });
     console.log(`CodeCartia 本地阅读器：http://127.0.0.1:${reader.port}`);
   }
 }

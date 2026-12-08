@@ -17,6 +17,8 @@ export type Scenario = { id: string; title: string; projectId: string; fileId: s
 export type Integration = { from: string; to: string; kind: 'request' | 'registers' | 'state-condition'; label: string; nodeIds: string[]; conditions?: string[]; caveat?: string };
 export type Report = {
   schemaVersion: 'codecartia-preview/1'; snapshotId: string; createdAt: string; origin: 'static';
+  /** Optional for older preview reports; comparison must label missing scope as unknown. */
+  comparisonScope?: { analyzerVersion: string; entries: string[]; connections: string[]; apiPrefix: string };
   projects: { id: string; name: string; root: string; frameworks: Record<string,string> }[];
   files: SourceFile[]; nodes: Node[]; edges: Edge[]; scenarios: Scenario[]; integrations: Integration[];
   resources: { resource: string; projectId: string; readers: { scenarioId: string; nodeIds: string[] }[]; writers: { scenarioId: string; nodeIds: string[] }[] }[];
@@ -24,6 +26,36 @@ export type Report = {
   diagnostics: { code: string; message: string; fileId?: string; line?: number }[];
   coverage: { complete: false; supported: string[]; limitations: string[]; files: number; durationMs: number };
 };
+
+/** Read-only query projection; does not change the preview report schema. */
+export type ImpactTarget = { kind: 'node'; nodeId: string } | { kind: 'file'; fileId: string } | { kind: 'line'; fileId: string; line: number };
+export type ImpactProof = { nodeId: string; seedNodeId: string; nodeIds: string[]; edgeIds: string[]; contextId: string | null; candidate: boolean; conditions: string[] };
+export type ImpactResult = {
+  snapshotId: string; target: ImpactTarget; mode: 'recorded-dependencies'; changeKind: 'potentially-affected'; seedCount: number;
+  steps: {
+    scenarioId: string; stepId: string; projectId: string; analysisTruncated: boolean; matchedNodeIds: string[];
+    reasons: (ImpactProof & { kind: 'membership' | 'dependency' | 'candidate-dependency'; occurrences: { conditions: string[]; binding?: string; role?: string }[] })[];
+  }[];
+  dependencies: ImpactProof[];
+  dependentFiles: { fileId: string; path: { nodeId: string; fromFileId: string; toFileId: string; kind: 'import' | 'component' }[] }[];
+  queryExecution: { complete: boolean; stoppedBy: ('states' | 'edges' | 'matches' | 'depth')[]; budget: { states: number; edges: number; matches: number; depth: number }; usage: { states: number; edges: number; matches: number } };
+  coverage: { complete: false; unsupportedRelationKinds: string[]; analysisTruncatedSteps: number; limitations: string[] };
+};
+
+export type SnapshotSummary = Pick<Report, 'snapshotId' | 'createdAt' | 'schemaVersion' | 'origin'> & {
+  projects: { id: string; root: string; name: string }[]; fileCount: number; scenarioCount: number;
+};
+export type SnapshotFileRef = { snapshotId: string; fileId: string };
+export type SnapshotFileChange = {
+  key: string; projectId: string; path: string; kind: 'added' | 'removed' | 'modified';
+  before: SnapshotFileRef | null; after: SnapshotFileRef | null;
+};
+export type SnapshotComparison = {
+  beforeSnapshotId: string; afterSnapshotId: string; files: SnapshotFileChange[];
+  summary: { added: number; removed: number; modified: number; unchanged: number };
+  coverage: { complete: false; diffEnumeration: 'captured-files'; scope: 'matched' | 'unknown'; limitations: string[] };
+};
+export type SnapshotFileImpact = { before: ImpactResult | null; after: ImpactResult | null };
 
 /** Shared extraction protocol. Parser modules export extract(ctx), synchronous.
  * ctx.files: SourceFile[], ctx.ts: trusted TypeScript library.
