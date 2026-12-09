@@ -127,5 +127,17 @@ test('local reader serves one snapshot, blocks foreign origins and retains previ
     assert.equal(handoffs.status, 200);
     assert.ok(handoffs.headers.get('content-type').startsWith('text/javascript'));
     assert.ok((await handoffs.text()).includes('export function resultHandoffsView'));
+    const processes = await fetch(`${base}/processes.js`);
+    const sceneProcess = await fetch(`${base}/scene-process.js`);
+    assert.equal(sceneProcess.status, 200);
+    assert.match(sceneProcess.headers.get('content-type'), /javascript/);
+    assert.match(await sceneProcess.text(), /sceneProcessOverview/);
+    const asyncFlow = await fetch(`${base}/async-flow.js`);
+    assert.equal(asyncFlow.status, 200);
+    assert.match(asyncFlow.headers.get('content-type'), /javascript/);
+    assert.match(await asyncFlow.text(), /asyncFlowView/);
+    assert.equal(processes.status, 200);
+    assert.ok(processes.headers.get('content-type').startsWith('text/javascript'));
+    assert.ok((await processes.text()).includes('export function objectProcessesView'));
   } finally { await reader.close(); }
 });

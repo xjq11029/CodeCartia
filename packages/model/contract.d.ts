@@ -24,11 +24,18 @@ export type EventAvailability = { initial: AvailabilityStatus; status: Availabil
     history: { stepId: string; nodeIds: string[]; before: string; value: string; beforeStatus: AvailabilityCheckStatus; status: AvailabilityCheckStatus; conditional: boolean }[] }[] };
 export type ResultHandoffCoverage = { complete: false; truncated: boolean; budget: { origins: number; depth: number; values: number; fields: number; transfers: number } };
 export type ResultHandoffEndpoint = { scenarioId: string; stepId: string; requestNodeId: string; requestNumber: number; routeId?: string; routeScenarioId?: string; routeStepId?: string; conditions: string[] };
-/** A captured storage result occurrence; schema keys and row identity remain unverified. */
-export type ResultObjectSource = { id: string; stepId: string; nodeId: string; projectId: string; resource: string; operation: string; path: string[] };
+/** A captured storage occurrence. Explicit model declarations do not prove live database identity. */
+export type ResultObjectSource = { id: string; stepId: string; nodeId: string; projectId: string; resource: string; operation: string; path: string[];
+  modelNodeId?: string; operationId?: string; collection?: boolean; identityChanged?: boolean; identityDeleted?: boolean; keyValues?: { attribute: string; value: string; known: boolean }[] };
+export type ObjectKeyStatus = 'key-matched-candidate' | 'conditional-key' | 'incomplete-key' | 'conflicting-key' | 'schema-unverified' | 'different-model' | 'unverified';
+export type ObjectKeyLink = { source: ResultObjectSource; modelNodeId?: string; status: ObjectKeyStatus; detail: string; declarationNotes: string[]; complete: false; databaseIdentity: 'unverified'; truncated: boolean;
+  keys: { kind: 'primary' | 'unique'; name?: string; nodeIds: string[]; status: ObjectKeyStatus; reason?: string;
+    fields: { attribute: string; column?: string; nullable: boolean; status: 'matched' | 'missing' | 'conflicting' | 'conditional' | 'unverified'; targetPaths: string[][] }[] }[] };
 export type ObjectConsumption = { complete: false; truncated: boolean;
+  keyBudget?: { attributes: number; constraints: number; fields: number; checks: number };
   budget: { uses: number; fields: number; depth: number; values: number; checks: number };
   uses: (Invocation & { nodeId: string; projectId: string; resource: string; operation: string; conditions: string[]; viaNodeId?: string; truncated: boolean;
+    objectLinks?: ObjectKeyLink[]; operationId?: string;
     selectors: { path: string[]; value: string; known: boolean }[];
     fields: { sourcePath: string[]; targetPath: string[]; storagePath: string[]; role: 'selector' | 'write' | 'receiver'; value: string; known: boolean; conditional: boolean; sourceObject?: ResultObjectSource;
       identity: { status: 'unverified' | 'different-resource' | 'conflicting-constraints' | 'same-resource-candidate'; detail: string } }[] })[] };
@@ -37,15 +44,45 @@ export type ResultHandoff = { id: string; source: ResultHandoffEndpoint & { id: 
   fields: { sourcePath: string[]; targetPath: string[]; value: string; known: boolean; conditional: boolean; sourceObject?: ResultObjectSource }[];
   consumption?: ObjectConsumption;
   resolution: 'candidate'; complete: false; truncated: boolean; caveat: string };
+export type ObjectProcessCoverage = { complete: false; truncated: boolean; checks: number;
+  budget: { events: number; fields: number; processes: number; items: number; checks: number } };
+/** One bounded replay history; fromEventId denotes a local candidate, never persistent identity. */
+export type ObjectProcess = { id: string; scenarioId: string; stepId: string; source: ResultObjectSource;
+  complete: false; databaseIdentity: 'unverified'; truncated: boolean;
+  items: (Invocation & { id: string; stepId: string; scenarioId: string; nodeId: string; projectId: string; modelNodeId?: string;
+    resource: string; operation: string; conditions: string[]; awaited: boolean; receiverId?: string; recordId?: string;
+    changesKey?: boolean; writesUnknown?: boolean; writes: { field: string; value: string; known: boolean }[];
+    status: 'origin' | 'candidate' | 'instance' | 'requery' | 'key-change' | 'delete' | 'unknown-write' | 'condition-gap' | 'unordered' | 'after-break' | 'requery-after-break' | 'unlinked' | 'truncated';
+    detail: string; fromEventId?: string; boundary?: 'key-change' | 'delete' | 'unordered'; boundaryDetail?: string;
+    keyStatus?: ObjectKeyStatus; keyDetail?: string; selectors?: { path: string[]; value: string; known: boolean }[]; truncated?: boolean })[] };
+/** Bounded Promise settlements; HTTP connections remain candidates. */
+export type AsyncFlow = { calls: (Invocation & { id: string; requestNodeId: string; requestNumber: number; client: 'axios' | 'unverified'; policy: 'axios-default' | 'unknown'; conditions: string[];
+  results: { id: string; responseNodeId?: string; responseFrameId?: string; status?: number; settlement: 'fulfilled' | 'rejected'; conditions: string[];
+    observers: { mode: 'await' | 'then' | 'catch' | 'finally'; nodeId?: string }[];
+    continuations: { nodeId: string; order: number; frameId?: string; stage: string; conditions: string[] }[] }[] })[];
+  coverage: { complete: false; truncated: boolean; checks: number; branches: number;
+    budget: { variants: number; branches: number; calls: number; evidence: number; checks: number } } };
 export type Step = { id: string; label: string; description: string; trigger: string; nodeIds: string[]; conditions: string[]; trace: TraceItem[]; effects: Effect[]; notes: string[]; after: string[]; truncated: boolean;
   eventId?: string; availability?: EventAvailability;
   resultHandoffCoverage?: ResultHandoffCoverage;
+  objectProcessCoverage?: ObjectProcessCoverage;
+  asyncFlow?: AsyncFlow;
   /** Optional in historical preview reports. Alternatives remain distinct query contexts. */
   business?: { items: BusinessItem[]; summary: string; complete: false; paths?: BusinessPath[];
     pathCoverage?: { complete: false; truncated: boolean; budget: { paths: number; itemsPerPath: number; checks: number }; checks: number } }; alternativeOf?: string;
   continuity?: { previousStepId: string; previousStepIds?: string[]; fields: { fieldId: string; label: string; value: string; nodeIds: string[]; sourceStepIds?: string[]; history?: FieldHistory[] }[]; complete: false };
 };
+export type ProcessDestination = { id: string; kind: 'request' | 'registers' | 'state-condition' | 'result-handoff';
+  scenarioId: string; stepId: string; sourceNodeIds: string[]; targetNodeIds: string[]; conditions: string[]; label: string; caveat?: string; handoffId?: string; sourceFrameId?: string; sourceOrder?: number; truncated: boolean };
+/** Reading projection, not a complete workflow or a proof of runtime order. */
+export type SceneBusinessProcess = { complete: false; truncated: boolean; actions: {
+  stepId: string; priorStepIds: string[]; objectProcessIds: string[]; destinations: ProcessDestination[];
+  outcomes: { pathId: string; objectEvidence: { processId: string; eventId: string }[]; destinationIds: string[] }[];
+  coverage: { complete: false; truncated: boolean; unavailable: string[]; checks: number;
+    budget: { paths: number; objectRefs: number; destinations: number; checks: number } };
+}[] };
 export type Scenario = { id: string; title: string; projectId: string; fileId: string; entryIds: string[]; steps: Step[]; relatedIds: string[]; kind: 'interaction' | 'route' | 'trigger' | 'event-listener';
+  businessProcess?: SceneBusinessProcess;
   continuityCoverage?: { complete: false; budget: { priorEvents: number; sequences: number }; checked: number; truncated: boolean } };
 export type Integration = { from: string; to: string; fromStepId?: string; toStepId?: string; kind: 'request' | 'registers' | 'state-condition'; label: string; nodeIds: string[]; conditions?: string[]; caveat?: string };
 export type Report = {
@@ -57,6 +94,7 @@ export type Report = {
   projects: { id: string; name: string; root: string; frameworks: Record<string,string> }[];
   files: SourceFile[]; nodes: Node[]; edges: Edge[]; scenarios: Scenario[]; integrations: Integration[];
   resultHandoffs?: ResultHandoff[];
+  objectProcesses?: ObjectProcess[];
   resources: { resource: string; projectId: string; readers: { scenarioId: string; nodeIds: string[] }[]; writers: { scenarioId: string; nodeIds: string[] }[] }[];
   connections: { from: string; to: string; basePath: string }[];
   diagnostics: { code: string; message: string; fileId?: string; line?: number }[];

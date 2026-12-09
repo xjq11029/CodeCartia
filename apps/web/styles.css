@@ -24,6 +24,18 @@
 .outcome-group>summary{cursor:pointer;font-size:12px;font-weight:600;line-height:2}.outcome-group>summary .badge{margin-left:8px}
 .handoff-events{list-style:none;padding:0;margin:10px 0}.handoff-field{border-top:1px solid #dce7df;margin-top:12px;padding-top:8px;min-width:0}.handoff-history{padding-left:20px;margin:8px 0}.handoff-history li{padding:8px 0;overflow-wrap:anywhere}.handoff-values{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0;font-size:11px;line-height:1.8}.handoff-values code{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;max-width:100%}.business-handoff .button{white-space:normal;text-align:left}
 .result-handoff { border-top: 1px solid var(--border, #dce3e8); padding: 18px 0; min-width: 0; }
+.object-process-list { padding-left: 24px; min-width: 0; }
+.object-process-list > li { margin: 12px 0; overflow-wrap: anywhere; }
+.scene-process { margin: 22px 0; min-width: 0; }
+.scene-process > h2 { font-size: 17px; }
+.scene-process-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.scene-process-action { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 14px; background: #fff; text-align: left; min-width: 0; overflow-wrap: anywhere; font-size: 11px; line-height: 1.7; }
+.scene-process-action strong { font-size: 12px; }
+.scene-process-action:hover, .scene-process-action.selected { border-color: #79a68b; background: #f3f8f4; }
+.scene-process-action .process-gap { color: #8b5e2f; }
+.outcome-process { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 5px; min-width: 0; }
+.result-handoff { scroll-margin-top: 18px; }
+@media (max-width: 650px) { .scene-process-actions { grid-template-columns: 1fr; } }
 .handoff-endpoints { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
 .handoff-endpoint { min-width: 0; overflow-wrap: anywhere; }
 .handoff-endpoint .button { display: block; white-space: normal; text-align: left; max-width: 100%; }
@@ -32,3 +44,4 @@
 .handoff-table th, .handoff-table td { text-align: left; vertical-align: top; padding: 8px; overflow-wrap: anywhere; border-bottom: 1px solid var(--border, #dce3e8); }
 .handoff-table code { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 640px) { .handoff-endpoints { grid-template-columns: 1fr; } }
+.async-evidence { margin: 10px 0; padding: 10px; border-left: 3px solid var(--border, #cbd5e1); overflow-wrap: anywhere; }

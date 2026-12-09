@@ -3,6 +3,10 @@ import { operationLabel } from './continuity.js';
 const fieldPath = parts => '$' + parts.map(key => key === '*' ? '[元素]' : /^[A-Za-z_$][\w$]*$/.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`).join('');
 const useLabel = { selector: '用于筛选对象', receiver: '沿前序查询操作实例', write: '作为写入内容' };
 const identityLabel = { unverified: '对象身份未核验', 'different-resource': '来源与接收资源不同', 'conflicting-constraints': '已知筛选约束不相容', 'same-resource-candidate': '同类资源筛选候选' };
+const keyLabel = { 'key-matched-candidate': '完整键传递候选', 'conditional-key': '键传递含条件来源', 'incomplete-key': '缺少完整键传递',
+  'conflicting-key': '键值冲突', 'schema-unverified': '键声明未核验', 'different-model': '模型声明不同', unverified: '对象衔接未核验' };
+const componentLabel = { matched: '已沿原对象传递', missing: '缺少原对象字段来源', conflicting: '已知值冲突', conditional: '条件来源之一', unverified: '空值或依据未核验' };
+const storageLabel = { create: '创建', findOne: '查询', findByPk: '按主键查询', findAll: '查询集合', findAndCountAll: '分页查询', update: '更新', save: '保存', destroy: '删除' };
 
 export function resultHandoffsView(report, { scenarioIds, stepId }, { el, button, viewCode, viewStep, limit = (_key, count) => count, more = () => null }) {
   const scenes = new Map(report.scenarios.map(scene => [scene.id, scene]));
@@ -35,6 +39,31 @@ export function resultHandoffsView(report, { scenarioIds, stepId }, { el, button
       const source = field.sourceObject, owner = source && stepOwners.get(source.stepId);
       return owner?.step.nodeIds.includes(source.nodeId) && button('查看来源对象代码', () => viewCode(owner.scene.id, source.stepId, source.nodeId), 'button text');
     };
+    const objectLinks = (use, useKey) => {
+      if (!use.objectLinks) return el('p', { class: 'section-note' }, '此快照未记录对象键约束核验。');
+      if (!use.objectLinks.length) return el('p', { class: 'section-note' }, '未取得字段所属对象的来源，不能核对完整键。');
+      return el('section', { class: 'business-section', 'aria-label': '对象生命周期依据' },
+        el('h4', {}, '对象生命周期依据'),
+        use.objectLinks.slice(0, limit(`${useKey}-objects`, 4)).map((link, j) => el('article', { class: 'business-action' },
+          el('strong', {}, `${link.source.resource}：${storageLabel[link.source.operation] || link.source.operation} → ${storageLabel[use.operation] || use.operation}`),
+          el('p', {}, keyLabel[link.status]), el('p', { class: 'section-note' }, link.detail),
+          sourceCode({ sourceObject: link.source }),
+          button('查看本次对象操作代码', () => viewCode(ref.scenarioId, ref.stepId, use.nodeId), 'button text'),
+          link.truncated && el('p', { class: 'notice-box' }, '键核验或前后操作依据已截断。'),
+          el('details', { 'data-disclosure': `${useKey}-object-${j}` }, el('summary', {}, '展开键声明与逐字段依据'),
+            link.modelNodeId && button('查看对象模型声明代码', () => viewCode(ref.scenarioId, ref.stepId, link.modelNodeId), 'button text'),
+            (link.declarationNotes || []).map(note => el('p', { class: 'section-note' }, note)),
+            link.keys.slice(0, limit(`${useKey}-object-${j}-keys`, 4)).map(check => el('div', {},
+              el('p', {}, `${check.kind === 'primary' ? '主键' : '唯一键'}${check.name ? ` ${check.name}` : ''}：${keyLabel[check.status]}`),
+              check.fields.map(field => el('p', {}, el('code', {}, field.attribute), field.column && field.column !== field.attribute ? `（数据库列 ${field.column}）` : '',
+                ` · ${componentLabel[field.status]}`, field.targetPaths.length ? ` · 请求字段 ${field.targetPaths.map(fieldPath).join('、')}` : '',
+                field.nullable && ' · 声明允许空值，仍需核验实际键值')),
+              check.reason && el('p', { class: 'section-note' }, check.reason),
+              check.nodeIds.map((nodeId, index) => button(`查看键约束声明代码${check.nodeIds.length > 1 ? ` · ${check.fields[index]?.attribute || index + 1}` : ''}`, () => viewCode(ref.scenarioId, ref.stepId, nodeId), 'button text')))),
+            more(`${useKey}-object-${j}-keys`, link.keys.length, 4, '项键约束')))),
+        more(`${useKey}-objects`, use.objectLinks.length, 4, '项对象依据'),
+        el('p', { class: 'section-note' }, '此处仅核对来源操作与本次操作之间的键传递。跨步骤连续性须结合对象过程中的中间操作与断点；模型声明、其他筛选条件、事务与完整生命周期仍需核验。'));
+    };
     return el('section', { class: 'business-section', 'aria-label': '接收端怎样使用这些字段' },
       el('h4', {}, '接收端怎样使用这些字段'),
       data.truncated && el('p', { class: 'notice-box' }, '接收端消费依据未完整展开；未列出的用途和身份约束仍然未知。'),
@@ -48,9 +77,11 @@ export function resultHandoffsView(report, { scenarioIds, stepId }, { el, button
           el('tbody', {}, use.fields.slice(0, limit(`${key}-${i}-fields`, 6)).map(field => el('tr', {},
             el('td', {}, el('code', {}, fieldPath(field.targetPath)), el('p', { class: 'section-note' }, field.value), !field.known && el('p', { class: 'section-note' }, '值未确定')),
             el('td', {}, useLabel[field.role], el('p', {}, el('code', {}, fieldPath(field.storagePath))), field.conditional && el('p', { class: 'section-note' }, '分支来源之一')),
-            el('td', {}, identityLabel[field.identity.status], el('p', { class: 'section-note' }, field.identity.detail),
+            el('td', {}, identityLabel[field.identity.status], el('p', { class: 'section-note' }, use.objectLinks?.length && field.identity.status === 'same-resource-candidate'
+              ? '此字段参与同类资源筛选；完整键的核对结果见下方对象生命周期依据，数据库实例尚未核验。' : field.identity.detail),
               field.sourceObject && el('p', { class: 'section-note' }, `来源：${field.sourceObject.resource} ${fieldPath(field.sourceObject.path)}`), sourceCode(field))))))),
         more(`${key}-${i}-fields`, use.fields.length, 6, '项字段用途'),
+        objectLinks(use, `${key}-${i}`),
         el('details', { 'data-disclosure': `${key}-${i}-constraints` }, el('summary', {}, '本次数据操作的筛选与条件'),
           !use.selectors.length && el('p', {}, '未取得明确筛选字段；不能据此确定操作对象。'),
           use.selectors.map(selector => el('p', {}, el('code', {}, fieldPath(selector.path)), `：${selector.value}${selector.known ? '' : '（值未确定）'}`)),

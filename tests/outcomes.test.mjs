@@ -146,12 +146,12 @@ test('branch projection budgets label partial evidence without inventing unobser
   assert.equal(checks.pathCoverage.checks, OUTCOME_BUDGET.checks); assert.equal(checks.pathCoverage.truncated, true);
 });
 
-test('a candidate HTTP call retains early rejection payload alongside the continuing response', async () => {
+test('a candidate HTTP call retains both source outcomes but only the fulfilled payload reaches normal continuation', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codecartia-outcomes-'));
   try {
     const files = {
       'portal/package.json': '{"dependencies":{"vue":"3","axios":"1"}}',
-      'portal/src/views/shipment/index.vue': `<template><button @click="send">发运</button><span>{{state}}</span></template><script setup>import {ref} from 'vue';import axios from 'axios';const state=ref();async function send(){const response=await axios.post('/dispatch',payload);state.value=response.state;}</script>`,
+      'portal/src/views/shipment/index.vue': `<template><button @click="send">发运</button><span>{{state}}</span></template><script setup>import {ref} from 'vue';import axios from 'axios';const state=ref();async function send(){const response=(await axios.post('/dispatch',payload)).data;state.value=response.state;}</script>`,
       'service/package.json': '{"dependencies":{"express":"4"}}',
       'service/app.js': `const express=require('express');const app=express();app.post('/dispatch',(req,res)=>{if(req.body.blocked)return res.status(403).json({state:'denied'});return res.json({state:'sent'});});`
     };
@@ -159,7 +159,7 @@ test('a candidate HTTP call retains early rejection payload alongside the contin
     const report = await analyze({ projects: [path.join(root, 'portal'), path.join(root, 'service')], connections: ['portal=service'] });
     const step = report.scenarios.find(scene => scene.kind === 'interaction').steps.find(step => step.label === '发运');
     const assignment = report.nodes.find(node => node.meta.target === 'state.value');
-    assert.equal(step.trace.find(trace => trace.nodeId === assignment.id).value, '取决于分支');
+    assert.equal(step.trace.find(trace => trace.nodeId === assignment.id).value, '"sent"');
     assert.ok(step.business.paths.some(item => item.outcome === 'rejected' && item.resolution === 'candidate'));
     assert.ok(step.business.paths.some(item => item.outcome === 'success' && item.resolution === 'candidate'));
   } finally {

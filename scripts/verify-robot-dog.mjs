@@ -209,6 +209,125 @@ check('任务详情回传字段只归入已有更新内容，未知筛选保留�
   const refresh = report.resultHandoffs.filter(item => nodes.get(item.target.requestNodeId)?.meta.path === '/tasks/list');
   assert.ok(refresh.length && refresh.every(item => item.consumption.uses.length === 0), '分页参数不作为对象身份字段');
 });
+check('显式对象键来自准确模型声明；缺失声明与不完整传递不提升为实例身份', () => {
+  assert.equal(report.comparisonScope.analyzerVersion, 'preview-static/11');
+  const models = report.nodes.filter(node => node.kind === 'storage-model');
+  const dict = models.find(node => node.meta.resource === 'dict');
+  assert.ok(dict.meta.keyConstraints.keys.some(key => key.kind === 'unique' && key.fields.length === 1 && key.fields[0].attribute === 'code'));
+  const receipt = models.find(node => node.meta.resource === 'notification_read');
+  assert.ok(receipt.meta.keyConstraints.keys.some(key => key.kind === 'unique' && key.fields.map(field => field.attribute).sort().join(',') === 'notificationId,username'));
+  const task = models.find(node => node.meta.resource === 'task');
+  assert.equal(task.meta.keyConstraints.keys.length, 0, '不从默认 id 或字段名补造显式主键');
+  const steps = new Map(report.scenarios.flatMap(scene => scene.steps.map(step => [step.id, step])));
+  for (const transfer of report.resultHandoffs) for (const use of transfer.consumption.uses) for (const link of use.objectLinks) {
+    assert.equal(link.complete, false); assert.equal(link.databaseIdentity, 'unverified');
+    assert.ok(steps.get(link.source.stepId).nodeIds.includes(link.source.nodeId));
+    if (use.resource === 'task') assert.equal(link.status, 'schema-unverified');
+    for (const key of link.keys) for (const id of key.nodeIds) {
+      assert.equal(nodes.get(id).kind, 'storage-key');
+      assert.ok(steps.get(transfer.target.stepId).nodeIds.includes(id));
+    }
+  }
+});
+check('对象过程保留实际步骤、条件断点与未知身份，不把详情回填拼成完整生命周期', () => {
+  const steps = new Map(report.scenarios.flatMap(scene => scene.steps.map(step => [step.id, step])));
+  assert.ok(report.objectProcesses.length > 0);
+  for (const process of report.objectProcesses) {
+    assert.equal(process.databaseIdentity, 'unverified'); assert.equal(process.complete, false);
+    assert.ok(steps.has(process.stepId));
+    const seen = new Set();
+    for (const item of process.items) {
+      assert.ok(steps.get(item.stepId).nodeIds.includes(item.nodeId));
+      assert.ok(nodes.has(item.nodeId));
+      if (item.fromEventId) assert.ok(seen.has(item.fromEventId));
+      if (process.truncated || ['unlinked', 'condition-gap', 'after-break', 'requery-after-break'].includes(item.status)) assert.equal(item.fromEventId, undefined);
+      if (item.resource === 'task' && item.keyStatus) assert.equal(item.keyStatus, 'schema-unverified');
+      seen.add(item.id);
+    }
+  }
+  const save = edit.steps.find(step => step.label === '保存' && !step.alternativeOf);
+  const process = report.objectProcesses.find(item => item.stepId === save.id && item.source.resource === 'task');
+  assert.ok(process);
+  assert.equal(process.source.operation, 'findByPk');
+  assert.ok(process.items.some(item => item.operation === 'update' && !item.fromEventId));
+});
+check('场景业务过程保留准确操作、结果调用和对象片段引用', () => {
+  const owners = new Map(report.scenarios.flatMap(scene => scene.steps.map(step => [step.id, { scene, step }])));
+  const processes = new Map(report.objectProcesses.map(process => [process.id, process]));
+  let references = 0;
+  for (const scene of report.scenarios) {
+    assert.equal(scene.businessProcess.complete, false);
+    assert.equal(scene.businessProcess.actions.length, scene.steps.length);
+    for (const action of scene.businessProcess.actions) {
+      const { step } = owners.get(action.stepId);
+      assert.equal(owners.get(action.stepId).scene.id, scene.id);
+      assert.equal(action.coverage.complete, false);
+      assert.ok(action.coverage.checks <= action.coverage.budget.checks);
+      assert.ok(action.priorStepIds.every(id => owners.get(id).scene.id === scene.id));
+      for (const outcome of action.outcomes) {
+        const result = step.business.paths.find(path => path.id === outcome.pathId);
+        assert.ok(result);
+        const terminal = step.business.items.find(item => item.id === result.terminalItemId);
+        for (const ref of outcome.objectEvidence) {
+          const process = processes.get(ref.processId), event = process.items.find(item => item.id === ref.eventId);
+          assert.equal(process.stepId, step.id); assert.equal(event.stepId, step.id);
+          assert.ok(event.framePath.includes(terminal.frameId));
+          assert.ok(event.conditions.every(condition => result.conditions.includes(condition)));
+          assert.ok(result.itemIds.some(id => {
+            const item = step.business.items.find(item => item.id === id);
+            return item.frameId === event.frameId && item.nodeIds.includes(event.nodeId) && item.order <= terminal.order;
+          }));
+          references++;
+        }
+        for (const id of outcome.destinationIds) {
+          const target = action.destinations.find(target => target.id === id);
+          assert.equal(target.kind, 'registers'); assert.equal(terminal.kind, 'wait');
+          assert.equal(target.sourceFrameId, terminal.frameId); assert.equal(target.sourceOrder, terminal.order);
+        }
+      }
+      for (const target of action.destinations) {
+        assert.equal(owners.get(target.stepId).scene.id, target.scenarioId);
+        assert.ok(target.sourceNodeIds.every(id => step.nodeIds.includes(id)));
+        assert.ok(target.targetNodeIds.every(id => owners.get(target.stepId).step.nodeIds.includes(id)));
+      }
+    }
+  }
+  assert.ok(references > 0);
+});
+check('任务保存的拒绝结果不自动续接成功响应或独立调度', () => {
+  const save = create.steps.find(step => step.label === '保存' && !step.alternativeOf);
+  const action = create.businessProcess.actions.find(action => action.stepId === save.id);
+  assert.ok(action.destinations.some(target => target.kind === 'state-condition' && report.scenarios.find(scene => scene.id === target.scenarioId).fileId.endsWith('/service/scheduler.js')));
+  const rejected = action.outcomes.filter(row => save.business.paths.find(path => path.id === row.pathId).outcome === 'rejected');
+  assert.ok(rejected.length);
+  assert.ok(rejected.every(row => row.destinationIds.length === 0));
+});
+check('异步结果与后续代码绑定同次请求，未知客户端策略不当成确定成功', () => {
+  let calls = 0, evidence = 0;
+  for (const scenario of report.scenarios) for (const step of scenario.steps) {
+    assert.equal(step.asyncFlow.coverage.complete, false);
+    assert.ok(step.asyncFlow.coverage.checks <= step.asyncFlow.coverage.budget.checks);
+    const seen = new Set();
+    for (const call of step.asyncFlow.calls) {
+      calls++; assert.ok(!seen.has(call.id)); seen.add(call.id);
+      assert.ok(step.nodeIds.includes(call.requestNodeId));
+      for (const result of call.results) {
+        assert.ok(step.nodeIds.includes(result.responseNodeId));
+        assert.ok(step.trace.some(trace => trace.nodeId === result.responseNodeId && trace.frameId === result.responseFrameId));
+        for (const row of result.continuations) {
+          evidence++; assert.equal(step.trace[row.order].nodeId, row.nodeId);
+          assert.equal(step.trace[row.order].frameId, row.frameId);
+          assert.deepEqual(step.trace[row.order].conditions, row.conditions);
+        }
+      }
+    }
+  }
+  assert.ok(calls > 0 && evidence > 0);
+  const save = edit.steps.find(step => step.label === '保存' && !step.alternativeOf);
+  const update = save.asyncFlow.calls.find(call => nodes.get(call.requestNodeId)?.meta.path === '/tasks/update');
+  assert.equal(update.policy, 'unknown', '真实工程有自定义客户端包装和拦截器，不能套用默认成功策略');
+  assert.deepEqual(new Set(update.results.map(result => result.settlement)), new Set(['fulfilled', 'rejected']));
+});
 for (const file of report.files) {
   const project = report.projects.find(p => p.id === file.projectId);
   assert.equal(hash(await fs.readFile(path.join(project.root, file.path), 'utf8')), file.hash, `源码变化需重新分析：${file.path}`);

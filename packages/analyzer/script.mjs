@@ -1,5 +1,6 @@
 import tsLibrary from 'typescript';
 import { parse as parseSfc } from '@vue/compiler-sfc';
+import { extractKeys } from './keys.mjs';
 
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options']);
 const STORAGE_METHODS = new Set(['create', 'bulkCreate', 'findAll', 'findOne', 'findByPk', 'findAndCountAll', 'findOrCreate', 'count', 'sum', 'max', 'min', 'update', 'upsert', 'destroy', 'increment', 'decrement', 'save', 'reload']);
@@ -17,6 +18,7 @@ export function extract(ctx) {
   const functions = new WeakMap();
   const functionEntries = [];
   const diagnosticCounts = new Map();
+  const modelDeclarations = new Map();
   const flag = (code, record, node, message) => {
     const key = `${code}:${record.file.id}`;
     if (!diagnosticCounts.has(key)) ctx.diagnostic(code, message, record.file.id, location(record, node).line);
@@ -371,7 +373,7 @@ export function extract(ctx) {
       if (receiver?.kind === 'route-builder' && (HTTP_METHODS.has(part.name) || part.name === 'all')) return receiver;
       if (receiver?.kind === 'http' && part.name === 'create') return { kind: 'http' };
       if (receiver?.kind === 'http-response' && ['status', 'set', 'header', 'type', 'cookie', 'clearCookie'].includes(part.name)) return receiver;
-      if (receiver?.kind === 'sequelize' && part.name === 'define') return { kind: 'model', resource: staticValue(node.arguments[0], current) ?? text(current.record, node.arguments[0]) };
+      if (receiver?.kind === 'sequelize' && part.name === 'define') return { kind: 'model', resource: staticValue(node.arguments[0], current) ?? text(current.record, node.arguments[0]), modelKey: `${current.record.file.id}:${node.getStart(current.record.ast)}` };
       if (receiver?.kind === 'model' && ['create', 'findOne', 'findByPk', 'save', 'reload'].includes(part.name)) return { ...receiver, instance: true };
     }
     return undefined;
@@ -490,10 +492,17 @@ export function extract(ctx) {
       action = addAction('http-request', `${method} ${typeof path === 'string' ? path : compact(text(record, pathExpr), 90)}`, { method, path: typeof path === 'string' ? path : undefined, pathExpression: text(record, pathExpr), transport: receiverKind?.kind === 'http-native' ? 'node-http' : 'http', dynamicPath: typeof path !== 'string' });
       if (typeof path !== 'string') flag('SCRIPT_DYNAMIC_HTTP', record, node, 'HTTP 动态地址保留源码表达式；未执行环境变量、配置或运行时参数。');
     } else if (receiverKind?.kind === 'model' && STORAGE_METHODS.has(part.name)) {
-      action = addAction('storage', `${receiverKind.resource}.${part.name}`, { resource: receiverKind.resource, operation: part.name, receiver: text(record, part.receiver), input: args[0], where: args[1], framework: 'sequelize' });
+      action = addAction('storage', `${receiverKind.resource}.${part.name}`, { resource: receiverKind.resource, operation: part.name, receiver: text(record, part.receiver), input: args[0], where: args[1], framework: 'sequelize', modelKey: receiverKind.modelKey });
     } else if (receiverKind?.kind === 'sequelize' && part.name === 'define') {
       const resource = staticValue(node.arguments[0], current);
       action = addAction('storage-model', `模型 ${resource ?? compact(args[0])}`, { resource, framework: 'sequelize' });
+      modelDeclarations.set(`${record.file.id}:${node.getStart(record.ast)}`, action.id);
+      action.meta.keyConstraints = extractKeys({ ts, attributes: node.arguments[1], options: node.arguments[2], unwrap, nameOf,
+        evidence: (source, key) => {
+          const fact = add(record, source, 'storage-key', `${resource} ${key.kind === 'primary' ? '主键' : '唯一键'} (${key.fields.map(field => field.attribute).join(', ')})`, { modelNodeId: action.id, resource, keyKind: key.kind }, conditions, owner);
+          ctx.addEdge(action.id, fact.id, 'declares-key', '声明对象键', [location(record, source)]);
+          return fact.id;
+        } });
     } else if ((['setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask'].includes(callee) && !root) || (receiverKind?.kind === 'cron' && ['schedule', 'createTask'].includes(part.name))) {
       const isCron = receiverKind?.kind === 'cron';
       const callback = node.arguments[isCron ? 1 : 0];
@@ -592,6 +601,11 @@ export function extract(ctx) {
     if (!ts.isImportDeclaration(node)) ts.forEachChild(node, child => walk(child, record, owner, conditions));
   }
   for (const record of records.values()) walk(record.ast, record, record.module, []);
+  for (const fact of ctx.nodes) if (fact.meta.modelKey) {
+    fact.meta.modelNodeId = modelDeclarations.get(fact.meta.modelKey);
+    delete fact.meta.modelKey;
+    if (fact.meta.modelNodeId) ctx.addEdge(fact.id, fact.meta.modelNodeId, 'uses-model', '使用此模型声明', [{ fileId: fact.fileId, line: fact.line, endLine: fact.endLine }]);
+  }
 
   // Same emitter import identity and literal event name are required; names alone never join buses.
   const listeners = ctx.nodes.filter(n => n.kind === 'event-listener' && n.meta?.event && n.meta?.emitterVerified);
@@ -601,5 +615,5 @@ export function extract(ctx) {
   }
   ctx.diagnostic('SCRIPT_SCOPE_LIMIT', 'JS/TS 静态切片：不执行源码；不完整推断动态属性、运行时注入、反射、跨函数实参值、任意包装器与完整控制流。重新赋值的绑定不沿用旧来源；条件为源码守卫，不是运行时路径证明。');
   // In-memory AST handles for the bounded context interpreter. Never serialized.
-  ctx.script = { records, functions, functionEntries, scopes, unwrap, location };
+  ctx.script = { records, functions, functionEntries, scopes, unwrap, location, resolve, bindingIdentity };
 }

@@ -4,6 +4,9 @@ import { createFreshnessView } from '/freshness.js';
 import { businessOutcomes } from '/outcomes.js';
 import { operationLabel, operationOptions, businessContinuity, businessAvailability } from '/continuity.js';
 import { resultHandoffsView } from '/handoffs.js';
+import { objectProcessesView } from '/processes.js';
+import { sceneProcessOverview, sceneProcessDestinations, outcomeProcessEvidence } from '/scene-process.js';
+import { asyncFlowView } from '/async-flow.js';
 import { parseReaderLocation, serializeReaderLocation, resolveReaderLocation, createLocationLoader } from '/location.js';
 
 const VIEWS = [['overview', '业务总览'], ['scenarios', '业务场景'], ['technical', '技术总览'], ['code', '场景代码'], ['impact', '影响查询'], ['comparison', '快照对照'], ['freshness', '源码检查']];
@@ -16,6 +19,7 @@ let analysisPoll;
 let publishedSnapshot = '';
 let locationNotice = '', locationFailure = false, sharedLocation = null;
 let renderedView = '';
+let processReturn = null;
 const app = document.getElementById('app');
 
 function append(parent, ...children) {
@@ -122,6 +126,7 @@ function normalizeReport(data) {
   return Object.freeze(report);
 }
 function activateReport(report) {
+  processReturn = null;
   freshness.activate(report);
   sharedLocation = null; locationNotice = ''; locationFailure = false;
   state.report = report; state.pendingSnapshot = publishedSnapshot && publishedSnapshot !== report.snapshotId ? publishedSnapshot : ''; state.analysisMessage = ''; state.limits = {}; state.sourceWindow = null;
@@ -234,6 +239,12 @@ function render() {
   if (sharedLocation) main.append(el('div', { class: 'location-share', role: 'status' }, el('div', {}, sharedLocation.message), el('input', { id: 'shared-location', type: 'text', readonly: true, value: sharedLocation.url, 'aria-label': '固定快照定位链接', onclick: event => event.target.select() }), el('div', { class: 'inline-actions' }, el('a', { class: 'button', href: sharedLocation.url }, '打开定位链接'), button('收起定位链接', () => { sharedLocation = null; render(); })), el('small', {}, '需在同一本地服务中打开；链接不包含源码，也不传送快照。')));
   if (state.analysisMessage || state.pendingSnapshot) main.append(el('div', { class: `banner ${state.pendingSnapshot ? 'success' : ''}`, role: 'status' }, el('span', {}, state.analysisMessage || '当前正在阅读历史快照；可切换到当前发布报告。'), state.pendingSnapshot && button(state.loading ? '切换中…' : '切换到新快照', () => loadReport(state.pendingSnapshot), 'button primary', { disabled: state.loading })));
   const content = el('main', { class: 'content', id: 'main-content' });
+  if (processReturn?.targetScenarioId === state.scenario && ['scenarios', 'code'].includes(state.view)) {
+    const previous = processReturn;
+    content.append(button(`← 返回原业务操作：${previous.label}`, () => {
+      processReturn = null; processUI().viewStep(previous.scenarioId, previous.stepId, false);
+    }, 'button process-return'));
+  }
   const views = { overview: businessOverview, scenarios: scenarioView, technical: technicalView, code: codeView, impact: impactView, comparison: () => comparison.view(state.report), freshness: () => freshness.view(state.report, state) };
   content.append((views[state.view] || businessOverview)());
   const standalone = ['comparison', 'freshness'].includes(state.view);
@@ -306,10 +317,32 @@ function integrationView(scenarios, stepId) {
     el('details', { class: 'diagnostics', 'data-disclosure': 'resource-integration' }, el('summary', {}, `业务对象与结果去向 · ${resources.length} 类资源`), el('p', { class: 'section-note' }, '同类对象的读写关联。每项都可展开到操作依据；共享资源不表示执行先后。'), resources.slice(0, limit('resources', 15)).map(resource => el('div', { class: 'module-card' }, el('div', { class: 'module-title' }, resource.resource), el('div', { class: 'module-members' }, ['writers', 'readers'].map(kind => el('div', {}, el('h3', {}, kind === 'writers' ? '产生或改变对象' : '读取或消费对象'), resource[kind].slice(0, 10).map(item => button(index.scenarios.get(item.scenarioId)?.title || item.scenarioId, () => jumpScenario(item.scenarioId), 'reverse-link')), resource[kind].length > 10 && el('p', {}, `还有 ${resource[kind].length - 10} 项，详见报告 JSON。`)))))), more('resources', resources.length, 15, '类资源')));
 }
 function resultHandoffs(scenarios, stepId) {
-  return resultHandoffsView(state.report, { scenarioIds: scenarios.map(scene => scene.id), stepId }, { el, button, limit, more,
+  const selection = { scenarioIds: scenarios.map(scene => scene.id), stepId }, ui = { el, button, limit, more,
     viewStep: (scenarioId, stepId) => { state.project = ''; state.entryKind = ''; selectStep(scenarioId, stepId, 'scenarios'); },
     viewCode: (scenarioId, stepId, nodeId) => { state.project = ''; state.entryKind = ''; selectStep(scenarioId, stepId, 'code'); selectNode(nodeId); }
-  });
+  };
+  return el('div', {}, objectProcessesView(state.report, selection, ui), resultHandoffsView(state.report, selection, ui));
+}
+function processUI() {
+  const prepare = (scenarioId, stepId) => {
+    const scene = index.scenarios.get(scenarioId), step = scene?.steps.find(item => item.id === stepId);
+    state.limits.steps = Math.max(limit('steps', 40), scene ? mainSteps(scene).findIndex(item => item.id === (step?.alternativeOf || stepId)) + 1 : 0);
+    state.project = ''; state.entryKind = '';
+  };
+  return { el, button, limit, more,
+    viewStep: (scenarioId, stepId, remember = true) => {
+      if (remember && scenarioId !== state.scenario && currentStep()) processReturn = { scenarioId: state.scenario, stepId: state.step,
+        label: `${currentScenario().title} / ${operationLabel(currentStep(), currentScenario())}`, targetScenarioId: scenarioId };
+      prepare(scenarioId, stepId); selectStep(scenarioId, stepId, 'scenarios');
+    },
+    viewCode: (scenarioId, stepId, nodeId) => { prepare(scenarioId, stepId); selectStep(scenarioId, stepId, 'code'); selectNode(nodeId); },
+    viewProcess: (scenarioId, stepId, processId) => {
+      const rows = state.report.objectProcesses.filter(process => process.scenarioId === scenarioId && process.stepId === stepId);
+      state.limits[`object-processes-${stepId}`] = Math.max(4, rows.findIndex(process => process.id === processId) + 1);
+      prepare(scenarioId, stepId); selectStep(scenarioId, stepId, 'scenarios');
+      document.getElementById(processId)?.scrollIntoView({ block: 'start' });
+    }
+  };
 }
 function sharedSteps(scenarios) {
   const allowed = new Set(scenarios.map(scenario => scenario.id)); const shared = [];
@@ -344,7 +377,9 @@ function businessDetails(step, scenario) {
     button('查看代码依据 →', () => { state.view = 'code'; selectNode(item.nodeIds[0]); }, 'button text', { 'aria-label': `查看${item.label}的代码依据 ${number + 1}` }));
   return el('div', { class: 'business-details', 'aria-label': '业务规则与结果' },
     businessAvailability(step, scenario, { el, button, viewCode: (stepId, nodeId) => { state.step = stepId; state.view = 'code'; selectNode(nodeId); } }),
-    businessOutcomes(step, { el, button, badge, itemView, limit, more, scopeLabel: id => index.nodes.get(id)?.label || '当前函数', viewCode: id => { state.view = 'code'; selectNode(id); } }),
+    businessOutcomes(step, { el, button, badge, itemView, limit, more, scopeLabel: id => index.nodes.get(id)?.label || '当前函数', viewCode: id => { state.view = 'code'; selectNode(id); }, processView: path => outcomeProcessEvidence(state.report, scenario, step, path, processUI()) }),
+    sceneProcessDestinations(state.report, scenario, step, processUI()),
+    asyncFlowView(state.report, scenario, step, processUI()),
     businessContinuity(step, scenario, { el, button, limit, more, viewStep: id => selectStep(scenario.id, id, 'scenarios'), viewCode: (stepId, nodeId) => { state.step = stepId; state.view = 'code'; selectNode(nodeId); } }),
     resultHandoffs([scenario], step.id),
     groups.filter(([, rows]) => rows.length).map(([heading, rows]) => el('section', { class: 'business-section' }, el('h3', {}, heading), rows.slice(0, limit(`business-${step.id}-${heading}`, 6)).map(itemView), more(`business-${step.id}-${heading}`, rows.length, 6, '项业务依据'))),
@@ -357,6 +392,7 @@ function scenarioView() {
   return el('div', {}, el('div', { class: 'breadcrumb' }, `${projectName(scenario.projectId)} / ${fileName(scenario.fileId)}`), title(scenario.title, '从页面操作读到结果。选择、保存与取消各有独立触发，编号用于阅读；具体条件可进入代码视图核对。'),
     el('div', { class: 'inline-actions' }, badge(`${mainSteps(scenario).length} 个步骤`, 'green'), button('查看同一场景代码 →', () => { state.view = 'code'; render(); }, 'button text'), button('复制场景链接', () => copyLocation({ view: 'scenarios', scenarioId: scenario.id })), currentStep() && button('复制此步骤链接', () => copyLocation({ view: 'scenarios', scenarioId: scenario.id, stepId: state.step }))),
     scenario.continuityCoverage && el('p', { class: scenario.continuityCoverage.truncated ? 'notice-box' : 'section-note' }, `操作组合已检查 ${scenario.continuityCoverage.checked} 组；最多 ${scenario.continuityCoverage.budget.priorEvents} 次前置选择、${scenario.continuityCoverage.budget.sequences} 组组合。${scenario.continuityCoverage.truncated ? '已达到组合上限，其余组合未展开。' : '未覆盖任意长度的完整用户过程。'}`),
+    sceneProcessOverview(state.report, scenario, state.step, processUI()),
     section('操作与业务过程', '选择步骤，直接阅读规则、变化与结果'),
     el('div', { class: 'steps' }, mainSteps(scenario).slice(0, limit('steps', 40)).map((base, position) => {
       const selected = state.step === base.id || currentStep()?.alternativeOf === base.id;

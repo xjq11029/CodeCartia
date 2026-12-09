@@ -35,7 +35,7 @@ export class ResultProvenance {
       ...(origin.consumer ? { consumer: { ...origin.consumer, path: [...origin.consumer.path, String(key)] } } : {}) })) } : { ...child, resultIncomplete: true };
   }
   recordField(value, key, child) {
-    return value.recordOrigin ? { ...child, recordOrigin: { ...value.recordOrigin, path: [...value.recordOrigin.path, String(key)] } } : child;
+    return value.recordOrigin ? { ...child, recordOrigin: { ...value.recordOrigin, ...(value.identityChanged ? { identityChanged: true } : {}), ...(value.identityDeleted ? { identityDeleted: true } : {}), path: [...value.recordOrigin.path, String(key)] } } : child;
   }
   join(left, right, value) {
     const key = originKey;
@@ -57,7 +57,7 @@ export class ResultProvenance {
       return { t: 'unknown', text: '结果来源超出展开范围', props: new Map(), resultIncomplete: true };
     }
     const visited = new Set(seen).add(value);
-    const copy = { ...value, ...(value.t === 'row' ? { t: 'object' } : {}), selection: undefined, resultOrigins: [{ source, path, conditional: false, ...(value.recordOrigin ? { record: value.recordOrigin } : {}) }],
+    const copy = { ...value, ...(value.t === 'row' ? { t: 'object' } : {}), selection: undefined, resultOrigins: [{ source, path, conditional: false, ...(value.recordOrigin ? { record: { ...value.recordOrigin, ...(value.identityChanged ? { identityChanged: true } : {}), ...(value.identityDeleted ? { identityDeleted: true } : {}) } } : {}) }],
       resultStructured: ['object', 'row', 'array'].includes(value.t) || value.resultStructured || Boolean(value.item) };
     if (value.props) copy.props = new Map([...value.props].map(([key, item]) => [key, this.response(this.recordField(value, key, item), source, [...path, key], visited, budget)]));
     if (value.items) copy.items = value.items.map((item, i) => this.response(item, source, [...path, String(i)], visited, budget));
@@ -126,9 +126,17 @@ export function buildResultHandoffs(ctx, results) {
         continue;
       }
       const sourceRoute = routes.get(transfer.source.routeId), targetRoute = routes.get(transfer.target.routeId);
-      const truncated = Boolean(step.truncated || sourceStep.step.truncated || result.handoffTruncated || result.consumptionTruncated || results.get(sourceStep.step.id)?.handoffTruncated);
+      const sourceResult = results.get(sourceStep.step.id);
+      const truncated = Boolean(step.truncated || sourceStep.step.truncated || result.handoffTruncated || result.consumptionTruncated || sourceResult?.handoffTruncated || sourceResult?.consumptionTruncated);
       if (truncated) step.resultHandoffCoverage.truncated = true;
       transfer.consumption.truncated ||= truncated;
+      if (truncated) for (const use of transfer.consumption.uses) for (const link of use.objectLinks || []) {
+        if (['key-matched-candidate', 'conditional-key'].includes(link.status)) {
+          link.status = 'unverified'; link.detail = '来源或接收分析已截断；键传递与对象过程未完整核验。';
+        }
+        link.truncated = true;
+        for (const key of link.keys) if (['key-matched-candidate', 'conditional-key'].includes(key.status)) key.status = 'unverified';
+      }
       // Evidence must belong to the actual consuming operation, not an
       // independent route expansion with unknown arguments.
       transfer.consumption.uses = transfer.consumption.uses.filter(use => {

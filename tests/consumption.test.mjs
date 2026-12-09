@@ -15,7 +15,7 @@ async function inspect({ source = "const item=await Assets.create({id:41,serial:
     const files = {
       'console/package.json': '{"dependencies":{"vue":"3","axios":"1"}}',
       'console/src/views/assets/index.vue': `<template><button @click="apply">登记资产</button></template>
-<script setup>import axios from 'axios';async function apply(){const result=await axios.post('/issue',{});const payload=${payload};${before}await axios.post('/apply',payload);${after}}</script>`,
+<script setup>import axios from 'axios';async function apply(){const result=(await axios.post('/issue',{})).data;const payload=${payload};${before}await axios.post('/apply',payload);${after}}</script>`,
       'service/package.json': '{"dependencies":{"express":"4","sequelize":"6"}}',
       'service/app.js': `const express=require('express');const {Sequelize}=require('sequelize');const db=new Sequelize('unused');
 const Assets=db.define('asset',{}),Other=db.define('audit',{});const app=express();${setup}

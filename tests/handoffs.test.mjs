@@ -7,7 +7,7 @@ import { analyze } from '../packages/analyzer/index.mjs';
 import { resolveReaderLocation } from '../apps/web/location.js';
 import { resultHandoffsView } from '../apps/web/handoffs.js';
 
-async function library({ open = 'visible.value=true;', mounted = '', choose = "ticket.value=await axios.post('/loans',{bookId:book.value});", submit = "await axios.post('/receipts',{loanId:ticket.value.loan.id,stamp:ticket.value.stamp});", response = 'res.status(201).json({loan:record,stamp:7});', extra = '', otherEntry = '', connected = true } = {}) {
+async function library({ open = 'visible.value=true;', mounted = '', choose = "ticket.value=(await axios.post('/loans',{bookId:book.value})).data;", submit = "await axios.post('/receipts',{loanId:ticket.value.loan.id,stamp:ticket.value.stamp});", response = 'res.status(201).json({loan:record,stamp:7});', extra = '', otherEntry = '', connected = true } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codecartia-handoffs-'));
   try {
     const files = {
@@ -74,7 +74,7 @@ test('an opaque record identifier crosses API scenarios through a choice and a l
 
 test('mount and opening responses retain real producer steps through preparation and remain separate between page entries', async () => {
   for (const source of ['mounted', 'open']) {
-    const report = await library({ [source]: "ticket.value=await axios.post('/loans',{});visible.value=true;", otherEntry: '<button @click="inspect">只查看</button>', extra: 'function inspect(){ticket.value={};visible.value=true;}' });
+    const report = await library({ [source]: "ticket.value=(await axios.post('/loans',{})).data;visible.value=true;", otherEntry: '<button @click="inspect">只查看</button>', extra: 'function inspect(){ticket.value={};visible.value=true;}' });
     const scene = sceneOf(report), step = scene.steps.find(step => step.label === '领取凭证' && !step.continuity);
     const transfer = transfersTo(report, step)[0];
     assert.equal(transfer.source.stepId, scene.steps[source === 'mounted' ? 0 : 1].id);
@@ -94,7 +94,7 @@ test('aliases and renamed copies preserve field origins, while overwritten and e
 });
 
 test('repeated requests and selections identify the actual response occurrence and drop overwritten earlier results', async () => {
-  const report = await library({ choose: "ticket.value=await axios.post('/loans',{});ticket.value=await axios.post('/loans',{});" });
+  const report = await library({ choose: "ticket.value=(await axios.post('/loans',{})).data;ticket.value=(await axios.post('/loans',{})).data;" });
   const scene = sceneOf(report), next = scene.steps.find(step => step.label === '领取凭证' && step.continuity?.previousStepIds.length === 2);
   assert.ok(next);
   const [transfer] = transfersTo(report, next);
@@ -111,11 +111,11 @@ test('conditional overwrite retains a possible source even when both branches ha
   assert.equal(field(transfer, 'stamp').conditional, true);
 });
 
-test('alternative responses keep their own status and guards and never turn unknown identifiers into known instance matches', async () => {
-  const report = await library({ choose: "ticket.value=await axios.post('/loans',{denied:unknownFlag});", response: "if(req.body.denied){return res.status(403).json({stamp:0});}res.status(201).json({loan:record,stamp:7});" });
+test('alternative fulfilled responses keep their own status and guards without asserting an instance identity', async () => {
+  const report = await library({ choose: "ticket.value=(await axios.post('/loans',{denied:unknownFlag})).data;", response: "if(req.body.denied){return res.status(202).json({stamp:0});}res.status(201).json({loan:record,stamp:7});" });
   const transfers = transfersTo(report, afterChoice(report));
   assert.equal(transfers.length, 2);
-  assert.ok(transfers.find(item => item.source.status === 403).source.conditions.includes('req.body.denied'));
+  assert.ok(transfers.find(item => item.source.status === 202).source.conditions.includes('req.body.denied'));
   assert.ok(transfers.find(item => item.source.status === 201).source.conditions.includes('!(req.body.denied)'));
   assert.ok(transfers.every(item => item.fields.every(field => field.conditional)));
   checkReferences(report);
@@ -139,7 +139,7 @@ test('field budgets remain visible on the consumer step', async () => {
 });
 
 test('two HTTP calls within one operation and a same-name field in another result stay distinct', async () => {
-  const report = await library({ choose: '', submit: "const a=await axios.post('/loans',{});const b=await axios.post('/loans',{});await axios.post('/receipts',{first:a.loan.id,second:b.loan.id});" });
+  const report = await library({ choose: '', submit: "const a=(await axios.post('/loans',{})).data;const b=(await axios.post('/loans',{})).data;await axios.post('/receipts',{first:a.loan.id,second:b.loan.id});" });
   const step = sceneOf(report).steps.find(step => step.label === '领取凭证' && !step.continuity);
   const transfers = transfersTo(report, step);
   assert.equal(transfers.length, 2);
@@ -158,7 +158,7 @@ test('unknown spread replacements keep earlier fields conditional and explicit r
 });
 
 test('probing an opaque scalar does not turn its unknown properties into transmitted object fields', async () => {
-  const report = await library({ response: 'res.json({stamp:req.body.code});', choose: "ticket.value=await axios.post('/loans',{code:unknownCode});", submit: "const probe=ticket.value.stamp.length;await axios.post('/receipts',{stamp:ticket.value.stamp});" });
+  const report = await library({ response: 'res.json({stamp:req.body.code});', choose: "ticket.value=(await axios.post('/loans',{code:unknownCode})).data;", submit: "const probe=ticket.value.stamp.length;await axios.post('/receipts',{stamp:ticket.value.stamp});" });
   const [transfer] = transfersTo(report, afterChoice(report));
   assert.deepEqual(transfer.fields.map(item => item.sourcePath), [['stamp']]);
   assert.deepEqual(transfer.fields.map(item => item.targetPath), [['stamp']]);
@@ -166,18 +166,18 @@ test('probing an opaque scalar does not turn its unknown properties into transmi
 
 test('source origin and consumer transfer budgets retain explicit partial coverage', async () => {
   const response = Array.from({ length: 10 }, (_, i) => `if(req.body.code===${i})return res.json({stamp:${i}});`).join('') + 'res.json({stamp:10});';
-  const report = await library({ response, choose: "ticket.value=await axios.post('/loans',{code:unknownCode});", submit: "await axios.post('/receipts',{stamp:ticket.value.stamp});" });
+  const report = await library({ response, choose: "ticket.value=(await axios.post('/loans',{code:unknownCode})).data;", submit: "await axios.post('/receipts',{stamp:ticket.value.stamp});" });
   const next = afterChoice(report);
   assert.equal(transfersTo(report, next).length, 8);
   assert.equal(next.resultHandoffCoverage.truncated, true);
-  const many = await library({ open: "ticket.value=await axios.post('/loans',{});visible.value=true;", choose: '', submit: Array.from({ length: 70 }, () => "await axios.post('/receipts',{stamp:ticket.value.stamp});").join('') });
+  const many = await library({ open: "ticket.value=(await axios.post('/loans',{})).data;visible.value=true;", choose: '', submit: Array.from({ length: 70 }, () => "await axios.post('/receipts',{stamp:ticket.value.stamp});").join('') });
   const step = sceneOf(many).steps.find(step => step.label === '领取凭证' && !step.continuity);
   assert.equal(transfersTo(many, step).length, 64);
   assert.equal(step.resultHandoffCoverage.truncated, true);
 });
 
 test('a truncated producer marks downstream handoffs as partial even after preparing the same opening state', async () => {
-  const report = await library({ open: "visible.value=true;ticket.value=await axios.post('/loans',{});recur();", extra: 'function recur(){recur();}' });
+  const report = await library({ open: "visible.value=true;ticket.value=(await axios.post('/loans',{})).data;recur();", extra: 'function recur(){recur();}' });
   const next = sceneOf(report).steps.find(step => step.label === '领取凭证' && !step.continuity);
   assert.ok(sceneOf(report).steps[1].truncated);
   assert.ok(transfersTo(report, next).length);

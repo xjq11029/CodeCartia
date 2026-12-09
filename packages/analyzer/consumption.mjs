@@ -1,5 +1,6 @@
 // Only value provenance establishes a request-field use. Resource names and
 // equal literals never establish object identity or a missing data-flow edge.
+import { checkObjectKeys, KEY_BUDGET } from './keys.mjs';
 export const CONSUMPTION_BUDGET = Object.freeze({ uses: 32, fields: 40, depth: 5, values: 256, checks: 16000 });
 
 const samePath = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -47,13 +48,17 @@ export class ObjectConsumption {
     visit(value, [], new Set());
     return { rows, truncated };
   }
-  storage(fact, receiver, args, conditions, show) {
+  storage(fact, receiver, args, conditions, show, modelNodeId, operationId) {
     const runtime = this.runtime, active = runtime.active;
     if (!active || !fact) return;
     const operation = fact.meta.operation, instance = receiver?.t === 'row';
     let selector, writes, viaNodeId;
     if (instance && receiver.selection) { selector = receiver.selection.value; viaNodeId = receiver.selection.nodeId; }
-    else if (operation === 'findByPk') selector = { t: 'object', props: new Map([['<primary-key>', args[0]]]) };
+    else if (operation === 'findByPk') {
+      const schema = runtime.ctx.nodeMap.get(modelNodeId)?.meta.keyConstraints;
+      const primary = !schema?.truncated && schema?.keys.find(key => key.kind === 'primary' && key.usable);
+      selector = { t: 'object', props: new Map([[primary?.fields.length === 1 ? primary.fields[0].attribute : '<primary-key>', args[0]]]) };
+    }
     else if (operation === 'update' || operation === 'destroy' || /^(findOne|findAll|findAndCountAll|count)$/.test(operation)) {
       const options = operation === 'update' ? args[1] : args[0];
       selector = options?.props?.get('where');
@@ -89,9 +94,19 @@ export class ObjectConsumption {
     if (selected.truncated || written.truncated) this.limited();
     for (const [transfer, fields] of groups) {
       if (transfer.consumption.uses.length >= CONSUMPTION_BUDGET.uses) { this.limited(transfer); continue; }
-      transfer.consumption.uses.push({ nodeId: fact.id, projectId: fact.projectId, resource: fact.meta.resource, operation,
+      const use = { nodeId: fact.id, projectId: fact.projectId, resource: fact.meta.resource, operation, operationId,
         ...runtime.frameInfo(), conditions: [...conditions], selectors, fields, ...(viaNodeId ? { viaNodeId } : {}),
-        truncated: selected.truncated || written.truncated });
+        truncated: selected.truncated || written.truncated };
+      use.objectLinks = checkObjectKeys(runtime.ctx, use, modelNodeId, {
+        selectorIncomplete: selector?.open || selector?.t === 'unknown' || selectors.some(item => item.path.some(part => part.startsWith('['))), identityChanged: Boolean(receiver?.identityChanged || receiver?.identityDeleted),
+        spend: () => {
+          if (++active.keyChecks <= KEY_BUDGET.checks) return true;
+          active.notes.add('对象键核验超过每步骤 16000 次字段检查预算，完整键衔接保持未知。');
+          this.limited(transfer); return false;
+        }
+      });
+      transfer.consumption.keyBudget = { ...KEY_BUDGET };
+      transfer.consumption.uses.push(use);
     }
     return selection;
   }

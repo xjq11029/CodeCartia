@@ -4,6 +4,9 @@ import { httpOutcome } from './outcomes.mjs';
 import { CONTINUITY_BUDGET, interactionSequences, describeContinuity, availabilityStatus, describeAvailability, availabilityChanged } from './continuity.mjs';
 import { ResultProvenance, buildResultHandoffs } from './handoffs.mjs';
 import { ObjectConsumption } from './consumption.mjs';
+import { ObjectProcessTrace, buildObjectProcesses, objectHistoryMatters } from './processes.mjs';
+import { AsyncFlow, TraceThrow, ASYNC_BUDGET } from './async-flow.mjs';
+import { ClientFlow } from './client-flow.mjs';
 
 // Bounded abstract interpretation of captured ASTs, never JS evaluation.
 // Values below are analysis values, not objects from the inspected application.
@@ -12,12 +15,9 @@ const unknown = text => ({ t: 'unknown', text, props: new Map() });
 const object = (props = {}, open = false) => ({ t: 'object', props: new Map(Object.entries(props)), open });
 const array = items => ({ t: 'array', items });
 const undef = () => literal(undefined);
-const truth = value => value?.t === 'literal' ? Boolean(value.value) : ['object', 'array', 'function', 'ref', 'model', 'row', 'form', 'namespace'].includes(value?.t) ? true : undefined;
+const truth = value => value?.t === 'literal' ? Boolean(value.value) : ['object', 'array', 'function', 'ref', 'model', 'row', 'form', 'namespace', 'promise'].includes(value?.t) ? true : undefined;
 const show = (value, depth = 0) => value?.t === 'literal' ? JSON.stringify(value.value) ?? 'undefined' : value?.t === 'unknown' ? value.text : value?.t === 'function' ? value.fact?.label || '回调' : value?.t === 'object' && depth < 1 ? `{ ${[...value.props].slice(0, 8).map(([key, item]) => `${key}: ${show(item, depth + 1)}`).join(', ')}${value.props.size > 8 ? ', …' : ''} }` : value?.t || '未知';
 const clean = value => value.replaceAll('?.', '.').replaceAll('!', '').replace(/\s+/g, '');
-class TraceThrow {
-  constructor(exits) { this.exits = exits; }
-}
 class Environment {
   constructor(parent, record, instance) { this.parent = parent; this.record = record || parent?.record; this.instance = instance || parent?.instance; this.runtime = parent?.runtime; this.values = new Map(); }
   get(name) {
@@ -39,6 +39,10 @@ export class ReaderTrace {
     this.journal = null; this.frame = null; this.frameSequence = 0; this.requestContext = null;
     this.provenance = new ResultProvenance(this);
     this.consumption = new ObjectConsumption(this);
+    this.objectProcess = new ObjectProcessTrace(this);
+    this.asyncFlow = new AsyncFlow(this); this.failureSink = null; this.deferredWrites = null;
+    this.clientFlow = new ClientFlow(this);
+    this.completionUncertain = false;
     if (!ctx.traceIndex) {
       const factByStart = new Map();
       for (const node of ctx.nodes) if (node.start !== undefined) {
@@ -52,7 +56,8 @@ export class ReaderTrace {
   }
   fact(node, env, kind) {
     if (env.record.synthetic || !node) return;
-    return (this.factByStart.get(`${env.record.file.id}:${node.getStart(env.record.ast)}`) || []).find(n => !kind || n.kind === kind);
+    const candidates = (this.factByStart.get(`${env.record.file.id}:${node.getStart(env.record.ast)}`) || []).filter(n => !kind || n.kind === kind);
+    return candidates.find(n => n.end === node.getEnd()) || candidates[0];
   }
   text(node, env) { return node?.getText(env.record.ast) || ''; }
   record(fact, conditions = [], depth = 0, binding, role, value) {
@@ -65,6 +70,12 @@ export class ReaderTrace {
   frameInfo() {
     return this.frame ? { frameId: this.frame.id, framePath: this.frame.path, scopeNodeId: this.frame.nodeId } : {};
   }
+  keyAttributes(modelNodeId) {
+    this.ctx.keyAttributeIndex ||= new Map();
+    if (!this.ctx.keyAttributeIndex.has(modelNodeId)) this.ctx.keyAttributeIndex.set(modelNodeId,
+      [...new Set((this.ctx.nodeMap.get(modelNodeId)?.meta.keyConstraints?.keys || []).flatMap(key => key.fields.map(field => field.attribute)))]);
+    return this.ctx.keyAttributeIndex.get(modelNodeId);
+  }
   business(item) {
     if (!this.active || this.active.truncated) return;
     this.active.business.push({ ...this.frameInfo(), order: Math.max(0, this.active.trace.length - 1), ...item, conditions: [...item.conditions] });
@@ -76,6 +87,7 @@ export class ReaderTrace {
   get(value, key, conditions = [], depth = 0) {
     if (!value) return unknown(String(key));
     this.read(value, key);
+    if (['axios-client', 'axios-interceptors', 'axios-manager'].includes(value.t)) return this.clientFlow.get(value, key);
     if (value.t === 'namespace') return this.export(value.record, key);
     if (value.t === 'external') return { ...value, name: `${value.name}.${key}` };
     if (value.t === 'ref' && key === 'value') return value.value;
@@ -91,12 +103,16 @@ export class ReaderTrace {
     if (value.t === 'literal' && value.value != null && key === 'length') return literal(String(value.value).length);
     return unknown(`${show(value)}.${key}`);
   }
-  put(value, key, next, fact) {
+  put(value, key, next, fact, conditions = [], dynamic = false) {
     if (!value) return;
+    this.objectProcess.assignment(value, key, next, fact, conditions, show, dynamic);
+    if (value.t === 'row' && (dynamic || this.keyAttributes(value.modelNodeId).includes(key))) {
+      this.write(value, 'identityChanged', literal(true));
+    }
     this.markWrite(value, key, fact);
     if (value.t === 'response' && key === 'statusCode') this.write(value, 'status', next);
     else if (value.t === 'ref' && key === 'value') this.write(value, 'value', next);
-    else if (value.t === 'field-ref' && key === 'value') this.put(value.object, value.key, next, fact);
+    else if (value.t === 'field-ref' && key === 'value') this.put(value.object, value.key, next, fact, conditions, dynamic);
     else if (value.props) this.write(value.props, key, next);
   }
   markWrite(value, key, fact) {
@@ -109,6 +125,11 @@ export class ReaderTrace {
     }
   }
   write(owner, key, value) {
+    if (this.deferredWrites?.yielded && this.deferredWrites.allowed.has(owner)) {
+      let slots = this.deferredWrites.changes.get(owner);
+      if (!slots) this.deferredWrites.changes.set(owner, slots = new Map());
+      if (!slots.has(key)) slots.set(key, owner instanceof Map ? owner.get(key) : owner[key]);
+    }
     if (this.journal?.allowed.has(owner)) {
       let slots = this.journal.get(owner);
       if (!slots) this.journal.set(owner, slots = new Map());
@@ -125,9 +146,9 @@ export class ReaderTrace {
       visited.add(value);
       if (value instanceof Environment) { owners.add(value.values); for (const item of value.values.values()) visit(item); visit(value.parent); return; }
       if (value.props instanceof Map) { owners.add(value.props); for (const item of value.props.values()) visit(item); }
-      if (['ref', 'response'].includes(value.t)) owners.add(value);
+      if (['ref', 'response', 'row'].includes(value.t)) owners.add(value);
       if (value.t === 'literal') return;
-      for (const key of ['value', 'body', 'object', 'item', 'fn', 'env']) visit(value[key]);
+      for (const key of ['value', 'body', 'object', 'item', 'fn', 'env', 'client', 'manager']) visit(value[key]);
       for (const item of value.items || []) visit(item);
     };
     for (const root of [env, ...this.modules.values(), ...this.instances.map(instance => instance.env)]) visit(root);
@@ -171,7 +192,7 @@ export class ReaderTrace {
     return branches.map(branch => branch.result);
   }
   branchValue(value, seen = new Map(), budget = { left: 256 }, depth = 0) {
-    if (!value || !['object', 'row', 'unknown', 'array', 'ref'].includes(value.t)) return value;
+    if (!value || !['object', 'row', 'unknown', 'array', 'ref', 'promise'].includes(value.t)) return value;
     if (seen.has(value)) return seen.get(value);
     if (depth > 5 || --budget.left < 0) {
       this.active?.notes.add('分支返回值摘录超过 5 层或 256 个对象；更深取值保留未知。');
@@ -181,10 +202,13 @@ export class ReaderTrace {
     if (value.props) copy.props = new Map([...value.props].map(([key, item]) => [key, this.branchValue(item, seen, budget, depth + 1)]));
     if (value.items) copy.items = value.items.map(item => this.branchValue(item, seen, budget, depth + 1));
     if (value.t === 'ref') copy.value = this.branchValue(value.value, seen, budget, depth + 1);
+    if (value.t === 'promise') copy.variants = this.asyncFlow.variants(value).map(item => ({ ...item, value: this.branchValue(item.value, seen, budget, depth + 1) }));
     return copy;
   }
   join(left, right, depth = 0) {
     if (left === right) return left;
+    if (left?.t === 'promise' || right?.t === 'promise') return this.asyncFlow.promise([left, right].flatMap(value => value?.t === 'promise'
+      ? this.asyncFlow.variants(value) : [{ kind: 'fulfilled', value, conditions: [], refs: [] }]));
     if (left?.t === 'literal' && right?.t === 'literal' && left.value === right.value) return this.provenance.join(left, right, { t: 'literal', value: left.value });
     const value = unknown('取决于分支');
     if (depth < 3) {
@@ -253,15 +277,16 @@ export class ReaderTrace {
     for (const statement of record.ast.statements) {
       if (ts.isImportDeclaration(statement)) {
         const target = this.ctx.resolveFile(record.file.id, statement.moduleSpecifier.text), targetRecord = target && this.ctx.script.records.get(target.id);
-        const load = imported => targetRecord && !target?.path.endsWith('.vue') ? this.export(targetRecord, imported) : { t: 'external', name: imported, library: statement.moduleSpecifier.text };
+        const load = imported => targetRecord && !target?.path.endsWith('.vue') ? this.export(targetRecord, imported) : this.clientFlow.external(statement.moduleSpecifier.text, imported, record);
         const clause = statement.importClause;
         if (clause?.name) env.set(clause.name.text, load('default'), true);
         if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) for (const binding of clause.namedBindings.elements) env.set(binding.name.text, load(binding.propertyName?.text || binding.name.text), true);
-        if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) env.set(clause.namedBindings.name.text, targetRecord ? { t: 'namespace', record: targetRecord } : { t: 'external', name: '*', library: statement.moduleSpecifier.text }, true);
+        if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) env.set(clause.namedBindings.name.text, targetRecord ? { t: 'namespace', record: targetRecord } : this.clientFlow.external(statement.moduleSpecifier.text, '*', record), true);
       } else if (ts.isVariableStatement(statement)) this.statement(statement, env, [], 0);
       else if (ts.isExpressionStatement(statement)) {
         const expression = statement.expression;
         if (instance && ts.isCallExpression(expression) && /^(defineExpose|onMounted|onBeforeMount|onActivated|watch|watchEffect)$/.test(this.text(expression.expression, env))) this.eval(expression, env);
+        else if (this.clientFlow.setup(expression)) this.eval(expression, env);
         if (ts.isBinaryExpression(expression) && /^(module\.)?exports/.test(this.text(expression.left, env))) this.eval(expression.right, env);
       }
     }
@@ -276,7 +301,10 @@ export class ReaderTrace {
     if (binding.import) return this.export(this.ctx.script.records.get(binding.targetFileId), binding.imported);
     const existing = env.values.get(binding.name);
     if (existing) return existing;
-    return binding.init ? this.eval(binding.init, env) : unknown(name);
+    if (!binding.init) return unknown(name);
+    const value = this.eval(binding.init, env);
+    if (value?.t === 'axios-client') env.values.set(binding.name, value);
+    return value;
   }
   createInstance(fileId, props = object(), parent, component) {
     if (this.instances.length >= 45 || parent?.ancestry.includes(fileId)) {
@@ -310,10 +338,14 @@ export class ReaderTrace {
     const fact = this.fact(node.parent, env, 'assignment') || this.ctx.nodeMap.get(this.active?.trace[0]?.nodeId);
     if (ts.isIdentifier(node)) {
       const previous = env.get(node.text);
-      if (env.record.synthetic && previous.t === 'ref') this.put(previous, 'value', value, fact);
+      if (env.record.synthetic && previous.t === 'ref') this.put(previous, 'value', value, fact, conditions);
       else env.set(node.text, value, false, fact);
     }
-    else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) this.put(this.eval(node.expression, env, conditions, depth), ts.isPropertyAccessExpression(node) ? node.name.text : show(this.eval(node.argumentExpression, env)).replace(/^"|"$/g, ''), value, fact);
+    else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const receiver = this.eval(node.expression, env, conditions, depth);
+      const key = ts.isPropertyAccessExpression(node) ? literal(node.name.text) : this.eval(node.argumentExpression, env);
+      this.put(receiver, show(key).replace(/^"|"$/g, ''), value, fact, conditions, key.t !== 'literal');
+    }
   }
   eval(node, env, conditions = [], depth = 0) {
     if (!node) return undef();
@@ -322,7 +354,14 @@ export class ReaderTrace {
       else if (!this.ctx.diagnostics.some(d => d.code === 'SETUP_BUDGET' && d.fileId === env.record.file.id)) this.ctx.diagnostic('SETUP_BUDGET', '局部初始化超过抽象解释预算，部分绑定保持未知。', env.record.file.id);
       return unknown('分析预算');
     }
-    node = this.ctx.script.unwrap(node);
+    while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node))) node = node.expression;
+    if (ts.isAwaitExpression(node)) {
+      const value = this.eval(node.expression, env, conditions, depth + 1);
+      if (this.deferredWrites) this.deferredWrites.yielded = true;
+      const fact = this.fact(this.ctx.script.unwrap(node.expression), env);
+      if (value?.t !== 'promise' && value?.t !== 'literal') this.failureSink?.push({ kind: 'throw', value: unknown('已等待调用可能抛出异常'), conditions: [...conditions, '已等待调用异常；错误内容未解析'] });
+      return this.asyncFlow.settle(value, conditions, fact);
+    }
     if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return literal(ts.isNumericLiteral(node) ? Number(node.text) : node.text);
     if (node.kind === ts.SyntaxKind.TrueKeyword) return literal(true);
     if (node.kind === ts.SyntaxKind.FalseKeyword) return literal(false);
@@ -372,8 +411,11 @@ export class ReaderTrace {
       if (condition !== undefined) return useRight ? this.eval(node.right, env, conditions, depth + 1) : left;
         const right = this.eval(node.right, env, [...conditions, op === ts.SyntaxKind.AmpersandAmpersandToken ? this.text(node.left, env) : `候选分支：${this.text(node.left, env)}`], depth + 1);
         if (op === ts.SyntaxKind.AmpersandAmpersandToken) return this.join(left, right);
-        // Unknown || fallback is not the fallback alone: preserve possible loaded fields.
-        return { t: 'unknown', text: this.text(node, env), props: new Map(right?.props || []), item: left.item || right?.item };
+        // Both operands remain possible. In particular, an uncertain response
+        // wrapper must not make data ?? response select only the fallback.
+        const joined = this.join(left, right);
+        joined.item = left.item || right?.item;
+        return joined;
       }
       const right = this.eval(node.right, env, conditions, depth + 1);
       if (left.t === 'literal' && right.t === 'literal') {
@@ -384,10 +426,14 @@ export class ReaderTrace {
       return unknown(this.text(node, env));
     }
     if (ts.isCallExpression(node)) return this.call(node, env, conditions, depth);
+    if (ts.isNewExpression(node) && ['Error', 'TypeError'].includes(this.text(node.expression, env))
+      && !this.ctx.script.resolve(node.expression, this.ctx.script.scopes.get(node) || env.record.scope)) {
+      return object({ message: node.arguments?.[0] ? this.eval(node.arguments[0], env, conditions, depth + 1) : literal(''), name: literal(this.text(node.expression, env)) });
+    }
     if (ts.isNewExpression(node) && this.text(node.expression, env) === 'Promise') {
       const executor = this.eval(node.arguments?.[0], env, conditions, depth);
       this.invoke(executor, [{ t: 'external', name: 'resolve' }, { t: 'external', name: 'reject' }], conditions, depth + 1);
-      return { t: 'promise', value: unknown('Promise 结果') };
+      return this.asyncFlow.promise(this.asyncFlow.uncertain('Promise executor 的完成与拒绝尚未求解'));
     }
     if (ts.isTemplateExpression(node)) {
       let text = node.head.text;
@@ -398,13 +444,24 @@ export class ReaderTrace {
   }
   call(node, env, conditions, depth) {
     const expression = this.ctx.script.unwrap(node.expression), callee = clean(this.text(expression, env));
-    const member = ts.isPropertyAccessExpression(expression) ? expression.name.text : undefined;
+    const member = ts.isPropertyAccessExpression(expression) ? expression.name.text
+      : ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression) ? expression.argumentExpression.text : undefined;
     const receiver = member ? this.eval(expression.expression, env, conditions, depth + 1) : null;
     const fn = member ? this.get(receiver, member) : this.eval(expression, env, conditions, depth + 1);
     const fact = this.fact(node, env);
     const args = node.arguments.map(arg => this.eval(arg, env, conditions, depth + 1));
     this.record(fact, conditions, depth);
+    if (receiver?.t === 'axios-manager') return this.clientFlow.registration(receiver, member, args, node, env, fact);
+    if ((receiver?.t === 'axios-client' && member === 'create') || fn?.client && fn.name === 'create') {
+      const keyNode = ts.isVariableDeclaration(node.parent) ? node.parent.name : node;
+      return this.clientFlow.create(args[0], this.clientFlow.binding(keyNode, env.record), receiver?.t === 'axios-client' ? receiver : fn.client);
+    }
     if (fact?.kind === 'http-request') {
+      const client = receiver?.t === 'axios-client' ? receiver : fn?.t === 'axios-client' ? fn : fn?.client;
+      const axios = Boolean(client);
+      const configCall = axios && (member === 'request' || (!member && !['get', 'post', 'put', 'patch', 'delete', 'head', 'options'].includes(fn?.name)));
+      const requestConfig = configCall ? args[0] : args[/^(POST|PUT|PATCH)$/i.test(fact.meta.method) ? 2 : 1];
+      if (configCall) args[1] = args[0]?.props?.get('data') || unknown('请求配置中的 data 未解析');
       this.business({ kind: 'request', label: `请求 ${fact.meta.method || ''} ${fact.meta.path || fact.label}`, nodeIds: [fact.id], conditions, values: this.values(args[1]), resolution: 'candidate' });
       const matches = this.ctx.httpMatches.get(fact.id) || [];
       const requestNumber = this.active ? ++this.active.httpRequests : 0;
@@ -416,23 +473,27 @@ export class ReaderTrace {
         const route = matches[0], entry = this.entries.get(route.meta.handlerId), response = { t: 'response', body: unknown('HTTP 响应'), responses: [],
           resultSource: { stepId: this.active.evidenceStepId, requestNodeId: fact.id, routeId: route.id, requestNumber } };
         this.record(route, [...conditions, '端点候选：未完整验证有序中间件'], depth + 1);
-        const previousRequest = this.requestContext;
+        const previousRequest = this.requestContext, previousCompletion = this.completionUncertain;
+        this.completionUncertain ||= !ts.isAwaitExpression(node.parent);
         this.requestContext = { requestNumber, stepId: this.active.evidenceStepId };
         try {
           if (entry) this.invoke(this.function(entry.node, this.module(entry.record)), [object({ body: args[1] || unknown('请求体'), params: unknown('路径参数'), query: unknown('查询参数') }), response, unknown('next')], [...conditions, '端点候选：未完整验证有序中间件'], depth + 2);
-        } finally { this.requestContext = previousRequest; }
-        // An early response in a returning branch is not the mutable state of
-        // the continuing branch, but it remains a possible HTTP result.
-        return response.responses.length ? response.responses.map(item => item.body).reduce((a, b) => this.join(a, b)) : response.body;
+        } catch (error) {
+          if (!(error instanceof TraceThrow)) throw error;
+          this.active.notes.add('候选服务端异常不直接作为客户端同步抛出；HTTP 错误映射仍未知。');
+        } finally { this.requestContext = previousRequest; this.completionUncertain = previousCompletion; }
+        const policy = this.clientFlow.policy(client, requestConfig, node, env);
+        return this.clientFlow.apply(this.asyncFlow.http(fact, requestNumber, response.responses, conditions, axios ? 'axios' : 'unverified', policy.known), policy, conditions, env, depth, show);
       }
-      return unknown(`响应(${fact.meta.path || fact.label})`);
+      return this.active ? this.asyncFlow.http(fact, requestNumber, [], conditions, 'unverified', false) : unknown(`响应(${fact.meta.path || fact.label})`);
     }
-    if (fact?.kind === 'storage-model') return { t: 'model', resource: fact.meta.resource, props: new Map() };
+    if (fact?.kind === 'storage-model') return { t: 'model', resource: fact.meta.resource, modelNodeId: fact.id, props: new Map() };
     const storage = ['create', 'bulkCreate', 'findAll', 'findOne', 'findByPk', 'findAndCountAll', 'update', 'destroy', 'save', 'count'];
     if (fact?.kind === 'storage' || (['model', 'row'].includes(receiver?.t) && storage.includes(member))) {
       const resource = fact?.meta.resource || receiver.resource;
       const operation = fact?.meta.operation || member;
-      const storageFact = fact?.kind === 'storage' ? fact : this.active ? this.dynamicFact(node, env, 'storage', `${resource}.${operation}`, { resource, operation, contextId: this.active.id }) : undefined;
+      const modelNodeId = receiver?.modelNodeId || fact?.meta.modelNodeId;
+      const storageFact = fact?.kind === 'storage' ? fact : this.active ? this.dynamicFact(node, env, 'storage', `${resource}.${operation}`, { resource, operation, contextId: this.active.evidenceStepId }) : undefined;
       if (fact?.kind !== 'storage' && storageFact) this.record(storageFact, conditions, depth);
       if (this.active && storageFact) {
         const isWrite = /^(create|bulkCreate|update|destroy|save|upsert)$/.test(operation);
@@ -441,11 +502,29 @@ export class ReaderTrace {
         this.active.effects.push({ nodeId: storageFact.id, resource, projectId: storageFact.projectId, operation, write: isWrite, fields: fields(input), conditions: [...conditions] });
         this.business({ kind: isWrite ? 'write' : 'read', label: `${isWrite ? operation === 'destroy' ? '删除' : /create/i.test(operation) ? '创建' : '更新' : '读取'} ${resource} 记录`, nodeIds: [storageFact.id], conditions, values: this.values(input), resolution: conditions.some(c => c.includes('端点候选')) ? 'candidate' : 'static' });
       }
-      const selection = this.consumption.storage(storageFact, receiver, args, conditions, show);
+      const model = this.ctx.nodeMap.get(modelNodeId);
+      this.record(model, conditions, depth, undefined, 'model-declaration');
+      if (storageFact && model && storageFact.meta.modelNodeId !== model.id) this.ctx.addEdge(storageFact.id, model.id, 'uses-model', '使用此模型声明', [{ fileId: storageFact.fileId, line: storageFact.line, endLine: storageFact.endLine }], undefined, 'static', this.active?.id);
+      for (const key of this.ctx.nodeMap.get(modelNodeId)?.meta.keyConstraints?.keys || []) for (const nodeId of key.nodeIds) {
+        this.record(this.ctx.nodeMap.get(nodeId), conditions, depth, undefined, 'key-declaration');
+      }
+      const processEvent = this.objectProcess.storage(storageFact, receiver, args, conditions, show, modelNodeId, ts.isAwaitExpression(node.parent));
+      const selection = this.consumption.storage(storageFact, receiver, args, conditions, show, modelNodeId, processEvent?.id);
       const recordOrigin = storageFact && this.active && /^(create|findOne|findByPk|findAll|findAndCountAll)$/.test(operation)
-        ? { id: `${this.active.evidenceStepId}:storage:${++this.active.storageCalls}`, stepId: this.active.evidenceStepId, nodeId: storageFact.id, projectId: storageFact.projectId, resource, operation, path: [] }
+        ? { id: `${this.active.evidenceStepId}:storage:${++this.active.storageCalls}`, stepId: this.active.evidenceStepId, nodeId: storageFact.id, projectId: storageFact.projectId, resource, operation, path: [], modelNodeId,
+          operationId: processEvent?.id,
+          collection: /^(findAll|findAndCountAll)$/.test(operation), keyValues: this.keyAttributes(modelNodeId).map(attribute => {
+            const value = operation === 'create' ? args[0]?.props?.get(attribute) : undefined;
+            return { attribute, value: show(value), known: value?.t === 'literal' && value.value !== undefined };
+          }) }
         : receiver?.recordOrigin;
-      const row = { t: 'row', resource, open: true, props: new Map(/^(create|bulkCreate)$/.test(operation) ? args[0]?.props || [] : []), recordOrigin, selection };
+      if (processEvent && /^(create|findOne|findByPk|findAll|findAndCountAll)$/.test(operation)) processEvent.recordId = recordOrigin?.id;
+      if (receiver?.t === 'row' && operation === 'update' && (args[0]?.t === 'unknown' || args[0]?.open || this.keyAttributes(modelNodeId).some(key => args[0]?.props?.has(key)))) {
+        this.write(receiver, 'identityChanged', literal(true));
+      }
+      if (receiver?.t === 'row' && operation === 'destroy') this.write(receiver, 'identityDeleted', literal(true));
+      const row = { t: 'row', resource, modelNodeId, identityChanged: receiver?.identityChanged, identityDeleted: receiver?.identityDeleted, open: true, props: new Map(/^(create|bulkCreate)$/.test(operation) ? args[0]?.props || [] : []),
+        recordOrigin: receiver?.identityChanged && recordOrigin ? { ...recordOrigin, identityChanged: true } : recordOrigin, selection };
       if (operation === 'findAll') return { t: 'unknown', text: `${resource} 查询结果集合`, props: new Map(), item: row };
       if (operation === 'findAndCountAll') return object({ count: unknown('总数'), rows: { t: 'unknown', text: `${resource} 查询结果集合`, props: new Map(), item: row } });
       return row;
@@ -457,19 +536,25 @@ export class ReaderTrace {
       const body = member === 'sendStatus' ? unknown('HTTP 状态文本') : args[0] || undef();
       if (fact) this.business({ kind: 'response', label: status === undefined ? '返回处理结果（HTTP 状态未确定）' : `返回 HTTP ${status}`, detail: show(body), branch: typeof status === 'number' && status >= 400 ? 'exception' : 'conditional', nodeIds: [fact.id], conditions, values: this.values(body), status, ...httpOutcome(status) });
       if (receiver.responses && fact) {
-        const source = { ...receiver.resultSource, responseNodeId: fact.id, conditions: [...conditions], status,
+        const source = { ...receiver.resultSource, responseNodeId: fact.id, responseFrameId: this.frame?.id, conditions: [...conditions], status,
           id: `${receiver.resultSource.stepId}:http:${receiver.resultSource.requestNumber}:response:${receiver.responses.length}` };
-        receiver.responses.push({ body: this.provenance.response(body, source), status });
+        receiver.responses.push({ body: this.provenance.response(body, source), status, source });
       }
       this.write(receiver, 'body', body); return receiver;
     }
     if (receiver?.t === 'response' && member === 'status') this.write(receiver, 'status', args[0] || unknown('HTTP 状态'));
     if (receiver?.t === 'response') return receiver;
     if (receiver?.t === 'external' && receiver.library === 'element-plus' && receiver.name === 'ElMessageBox' && member === 'confirm') return { t: 'promise', value: literal(true), condition: '用户确认；取消不调用成功回调' };
-    if (receiver?.t === 'promise' && member === 'then') return this.invoke(args[0], [receiver.value], [...conditions, receiver.condition || 'Promise 成功返回'], depth + 1);
+    if (receiver?.t === 'promise' && ['then', 'catch', 'finally'].includes(member)) {
+      let current = node;
+      while (current.parent && (ts.isParenthesizedExpression(current.parent) || ts.isAsExpression(current.parent) || ts.isNonNullExpression(current.parent)
+        || (ts.isPropertyAccessExpression(current.parent) && ['then', 'catch', 'finally'].includes(current.parent.name.text))
+        || (ts.isCallExpression(current.parent) && current.parent.expression === current))) current = current.parent;
+      return this.asyncFlow.chain(receiver, member, args, conditions, env, depth, fact, ts.isAwaitExpression(current.parent));
+    }
     if (callee === 'require' && args[0]?.t === 'literal') {
       const target = this.ctx.resolveFile(env.record.file.id, args[0].value), record = target && this.ctx.script.records.get(target.id);
-      return record ? record.exports.has('default') ? this.export(record, 'default') : { t: 'namespace', record } : { t: 'external', library: args[0].value, name: 'default' };
+      return record ? record.exports.has('default') ? this.export(record, 'default') : { t: 'namespace', record } : this.clientFlow.external(args[0].value, 'default', env.record);
     }
     const builtin = fn.t === 'external' && fn.library === 'vue' ? fn.name : ['defineProps', 'withDefaults', 'defineExpose'].includes(callee) && env.instance ? callee : '';
     if (builtin === 'defineProps') return env.instance?.props || object({}, true);
@@ -486,10 +571,14 @@ export class ReaderTrace {
     }
     if (callee === 'Object.assign') {
       for (const source of args.slice(1)) {
-        if (source?.t === 'unknown' || source?.open) for (const [key, previous] of args[0]?.props || []) {
-          if (!source.props?.has(key)) this.put(args[0], key, this.join(previous, unknown('合并对象可能覆盖此字段')), fact);
+        if (args[0]?.t === 'row' && (source?.t === 'unknown' || source?.open)) {
+          this.objectProcess.assignment(args[0], '<未确定字段>', unknown('合并对象可能覆盖键字段'), fact, conditions, show, true);
+          this.write(args[0], 'identityChanged', literal(true));
         }
-        for (const [key] of source?.props || []) this.put(args[0], key, this.get(source, key), fact);
+        if (source?.t === 'unknown' || source?.open) for (const [key, previous] of args[0]?.props || []) {
+          if (!source.props?.has(key)) this.put(args[0], key, this.join(previous, unknown('合并对象可能覆盖此字段')), fact, conditions);
+        }
+        for (const [key] of source?.props || []) this.put(args[0], key, this.get(source, key), fact, conditions);
       }
       return args[0];
     }
@@ -499,6 +588,7 @@ export class ReaderTrace {
     if (callee === 'JSON.stringify') return { t: 'json', source: args[0] };
     if (callee === 'JSON.parse') return args[0]?.t === 'json' ? args[0].source : unknown('JSON 解析结果');
     if (callee === 'Promise.all') return args[0] || unknown('并行结果');
+    if (['Promise.resolve', 'Promise.reject'].includes(callee)) return this.asyncFlow.promise([{ kind: callee === 'Promise.resolve' ? 'fulfilled' : 'rejected', value: args[0] || undef(), conditions: [...conditions], refs: [] }]);
     if (['String', 'Number', 'Boolean'].includes(callee)) return args[0]?.t === 'literal' ? literal(callee === 'String' ? String(args[0].value) : callee === 'Number' ? Number(args[0].value) : Boolean(args[0].value)) : unknown(this.text(node, env));
     if (receiver?.t === 'form' && member === 'validate') {
       if (this.active) this.active.notes.add('校验通过与未通过分别展开；是否停止提交以回调中的实际控制流为准。');
@@ -533,14 +623,27 @@ export class ReaderTrace {
       while (parent && (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent))) parent = parent.parent;
       const isAsync = fn.node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword);
       const awaited = ts.isAwaitExpression(parent);
-      try { return this.invoke(fn, args, isAsync && !awaited ? [...conditions] : conditions, depth + 1, fact); }
-      catch (error) {
-        if (error instanceof TraceThrow && isAsync && !awaited) {
-          this.active?.notes.add('未等待的异步函数抛出对应 Promise 拒绝，不同步中止调用方；完整 Promise 传播尚未展开。');
-          return unknown('未等待的 Promise 拒绝');
+      const previousCompletion = this.completionUncertain;
+      this.completionUncertain ||= isAsync && !awaited;
+      try {
+        if (isAsync && !awaited) {
+          const previous = this.deferredWrites;
+          const deferred = { allowed: this.mutableOwners(env), changes: new Map(), yielded: false };
+          this.deferredWrites = deferred;
+          try { return this.branchValue(this.invoke(fn, args, [...conditions], depth + 1, fact)); }
+          finally {
+            this.deferredWrites = previous;
+            // Async functions run their prefix synchronously. Only writes
+            // after a suspension are uncertain when the caller did not wait.
+            for (const [owner, slots] of deferred.changes) for (const [key, before] of slots) {
+              const after = owner instanceof Map ? owner.get(key) : owner[key];
+              this.write(owner, key, this.join(before || undef(), after || undef()));
+            }
+          }
         }
-        throw error;
+        return this.invoke(fn, args, conditions, depth + 1, fact);
       }
+      finally { this.completionUncertain = previousCompletion; }
     }
     if (this.active && ['setInterval', 'setTimeout'].includes(callee)) this.active.notes.add(`${callee} 注册后等待独立触发，不在当前调用中立即执行回调。`);
     return unknown(this.text(node, env).slice(0, 180));
@@ -549,6 +652,8 @@ export class ReaderTrace {
     if (fn?.t !== 'function') return unknown('未解析回调');
     if (depth > 30 || (this.active && ++this.active.calls > 450)) { if (this.active) this.active.truncated = true; return unknown('展开深度或调用预算'); }
     const previousFrame = this.frame;
+    const previousSink = this.failureSink; this.failureSink = [];
+    const isAsync = fn.node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword);
     const frameId = `call:${++this.frameSequence}`;
     this.frame = { id: frameId, path: [...(previousFrame?.path || []), frameId], nodeId: fn.fact?.id };
     this.record(fn.fact, conditions, depth, fn.node.parameters.map((p, i) => `${p.name.getText(fn.env.record.ast)} ← ${show(args[i])}`).join('；'));
@@ -560,9 +665,9 @@ export class ReaderTrace {
       this.bind(p.name, arg, env);
     }
     try {
-      if (!ts.isBlock(fn.node.body)) return this.eval(fn.node.body, env, conditions, depth);
-      const flow = this.block(fn.node.body.statements, env, conditions, depth);
-      const exits = flow.exits || [];
+      const flow = ts.isBlock(fn.node.body) ? this.block(fn.node.body.statements, env, conditions, depth)
+        : { returned: true, exits: [{ kind: 'return', value: this.eval(fn.node.body, env, conditions, depth), conditions: [...conditions] }] };
+      const exits = [...(flow.exits || []), ...this.failureSink];
       for (const exit of exits.filter(exit => exit.kind === 'return' && exit.nodeId && exit.value?.t !== 'response')) {
         const rejected = exit.empty && exit.conditions.includes('表单校验未通过');
         this.business({ kind: exit.empty ? 'stop' : 'return', label: rejected ? '校验未通过，结束当前函数' : exit.empty ? '结束当前函数' : '返回函数结果',
@@ -572,17 +677,28 @@ export class ReaderTrace {
       const thrown = exits.filter(exit => exit.kind === 'throw');
       const values = exits.filter(exit => exit.kind === 'return').map(exit => exit.value || undef());
       if (!flow.returned) values.push(undef());
+      if (isAsync) return this.asyncFlow.promise([
+        ...exits.filter(exit => exit.kind === 'return').map(exit => ({ kind: 'fulfilled', value: exit.value || undef(), conditions: exit.conditions, refs: exit.refs || [] })),
+        ...(!flow.returned ? [{ kind: 'fulfilled', value: undef(), conditions: [...conditions, ...(flow.guards || [])], refs: [] }] : []),
+        ...thrown.map(exit => ({ ...exit, kind: 'rejected', refs: exit.refs || [] }))
+      ]);
       if (!values.length && thrown.length) throw new TraceThrow(thrown);
       if (thrown.length) {
         // Continuing the caller is conditional on this invocation returning.
         // Keep a visible guard instead of treating a thrown value as a return.
         conditions.push(`调用 ${fn.fact?.label || '函数'} 正常返回；抛出异常的分支不继续`);
+        previousSink?.push(...thrown);
       }
       return values.length ? values.reduce((a, b) => this.join(a, b)) : undef();
-    } finally { this.frame = previousFrame; }
+    } catch (error) {
+      if (!(error instanceof TraceThrow) || !isAsync) throw error;
+      return this.asyncFlow.promise(error.exits.map(exit => ({ ...exit, kind: 'rejected', refs: exit.refs || [] })));
+    } finally { this.frame = previousFrame; this.failureSink = previousSink; }
   }
   block(statements, env, conditions, depth) {
-    const active = [...conditions], exits = [];
+    const active = [...conditions], exits = [], previousSink = this.failureSink;
+    this.failureSink = exits;
+    try {
     for (const s of statements) if (ts.isFunctionDeclaration(s) && s.name) env.set(s.name.text, this.function(s, env), true);
     for (const statement of statements) {
       let result;
@@ -593,6 +709,7 @@ export class ReaderTrace {
       active.push(...(result?.guards || []));
     }
     return { returned: false, exits, guards: active.slice(conditions.length) };
+    } finally { this.failureSink = previousSink; }
   }
   statement(node, env, conditions, depth) {
     if (!node || this.active?.truncated) return;
@@ -610,7 +727,7 @@ export class ReaderTrace {
     else if (ts.isThrowStatement(node)) {
       const value = this.eval(node.expression, env, conditions, depth);
       this.record(this.fact(node, env, 'error'), conditions, depth);
-      return { returned: true, exits: [{ kind: 'throw', value, conditions: [...conditions] }] };
+      return { returned: true, exits: [{ kind: 'throw', value, conditions: [...conditions], nodeId: this.fact(node, env, 'error')?.id }] };
     }
     else if (ts.isIfStatement(node)) {
       const value = truth(this.eval(node.expression, env, conditions, depth)); const text = this.text(node.expression, env);
@@ -631,18 +748,38 @@ export class ReaderTrace {
       const continued = (guard, branch) => [guard, ...(branch?.guards || [])].map(value => `(${value})`).join(' && ');
       return { exits, guards: yes?.guards?.length || no?.guards?.length ? [`(${continued(text, yes)}) || (${continued(`!(${text})`, no)})`] : [] };
     } else if (ts.isTryStatement(node)) {
+      let tried;
       const [result, caught] = this.alternatives([
-        () => this.statement(node.tryBlock, env, [...conditions, '正常路径；前置调用返回成功'], depth),
+        () => tried = this.statement(node.tryBlock, env, [...conditions], depth),
         () => {
-          if (!node.catchClause) return { returned: true, exits: [{ kind: 'throw', value: unknown('调用可能抛出异常'), conditions: [...conditions, '异常向上层传播'] }] };
-          const catchEnv = new Environment(env); if (node.catchClause.variableDeclaration) this.bind(node.catchClause.variableDeclaration.name, unknown('捕获异常'), catchEnv);
-          return this.statement(node.catchClause.block, catchEnv, [...conditions, '异常分支；不与正常路径串行，失败前写入未重建'], depth);
+          const failures = (tried?.exits || []).filter(exit => exit.kind === 'throw');
+          if (!failures.length || !node.catchClause) return { returned: true, exits: failures };
+          const paths = this.alternatives(failures.slice(0, ASYNC_BUDGET.variants).map(exit => () => {
+            if (this.active && ++this.active.asyncBranches > ASYNC_BUDGET.branches) { this.asyncFlow.limited(); return { returned: true, exits: [exit] }; }
+            const catchEnv = new Environment(env);
+            if (node.catchClause.variableDeclaration) this.bind(node.catchClause.variableDeclaration.name, exit.value, catchEnv);
+            const guards = [...exit.conditions, '异常分支；失败前局部写入状态未重建'];
+            const fact = this.dynamicFact(node.catchClause, env, 'async-handler', '捕获异常并处理', {});
+            this.record(fact, guards, depth, undefined, 'async-handler');
+            this.asyncFlow.observe([{ refs: exit.refs || [] }], 'catch', fact);
+            return this.statement(node.catchClause.block, catchEnv, guards, depth);
+          }), env);
+          if (failures.length > ASYNC_BUDGET.variants) { this.asyncFlow.limited(); paths.push({ returned: true, exits: failures.slice(ASYNC_BUDGET.variants) }); }
+          return { returned: paths.every(path => path?.returned), exits: paths.flatMap(path => path?.exits || []),
+            guards: paths.length === 1 ? paths[0]?.guards || [] : ['捕获后的继续路径仍取决于异常分支'] };
         }
       ], env);
       const normalExits = (result?.exits || []).filter(exit => exit.kind !== 'throw');
       const exits = [...normalExits, ...(caught?.exits || [])];
       const guards = result?.returned ? ['异常分支继续；正常路径已结束', ...(caught?.guards || [])] : caught?.returned ? ['正常路径继续；异常路径已结束', ...(result?.guards || [])] : [];
-      const final = node.finallyBlock && this.statement(node.finallyBlock, env, conditions, depth);
+      let final;
+      const finalGuards = [...conditions];
+      if (node.finallyBlock) {
+        const refs = this.asyncFlow.refs([...(result?.guards || []), ...(result?.exits || []).flatMap(exit => exit.conditions), ...(caught?.guards || []), ...(caught?.exits || []).flatMap(exit => exit.conditions)]);
+        if (refs.length) this.asyncFlow.guard([{ conditions: ['try/catch 的已展开路径进入收尾'], refs }], 'finally 收尾处理', finalGuards);
+      }
+      try { final = node.finallyBlock && this.statement(node.finallyBlock, env, finalGuards, depth); }
+      catch (error) { if (!(error instanceof TraceThrow)) throw error; final = { returned: true, exits: error.exits }; }
       if (final?.returned) return final;
       const carried = exits.map(exit => {
         // A reference returned before finally can be mutated there. Branch
@@ -663,7 +800,9 @@ export class ReaderTrace {
   start(id, action, evidenceStepId = id) {
     const previous = this.active;
     this.active = { id, evidenceStepId, trace: [], nodeIds: new Set(), notes: new Set(), effects: [], business: [], resultHandoffs: [], httpRequests: 0, handoffTruncated: false,
-      consumptionIndex: new Map(), consumptionChecks: 0, consumptionTruncated: false, storageCalls: 0,
+      consumptionIndex: new Map(), consumptionChecks: 0, consumptionTruncated: false, storageCalls: 0, keyChecks: 0,
+      objectEvents: [], objectProcessTruncated: false,
+      asyncCalls: [], asyncGuards: new Map(), asyncGuardSequence: 0, asyncBranches: 0, asyncTruncated: false,
       changed: new Set(), written: new Set(), reads: new Set(), writeEvidence: new Map(), calls: 0, truncated: false };
     try { action(); } catch (error) {
       if (error instanceof TraceThrow) this.active.notes.add('此入口的已展开路径抛出异常；外层处理与失败前写入是否回滚仍需核对。');
@@ -677,6 +816,8 @@ export class ReaderTrace {
         if (nodeIds.length) result.fieldWrites.push({ fieldId: field.fieldId, nodeIds });
       }
     }
+    this.objectProcess.finish(result);
+    result.asyncFlow = this.asyncFlow.finish(result);
     this.active = previous; return result;
   }
   mounted() {
@@ -738,7 +879,9 @@ export class ReaderTrace {
     } finally { this.active = previous; this.readSet = readSet; }
   }
   openContainers() {
-    return this.instances.flatMap(instance => instance.descriptor.containers.filter(container => truth(this.expression(container.meta.model, instance.env)) === true).map(container => ({ instance, container })));
+    // An async opener may not have completed yet. Keep a conditional form
+    // context; availability rechecks its open condition before every action.
+    return this.instances.flatMap(instance => instance.descriptor.containers.filter(container => truth(this.expression(container.meta.model, instance.env)) !== false).map(container => ({ instance, container })));
   }
   edit(fields, instance) {
     for (const field of fields) {
@@ -762,7 +905,7 @@ export function buildScenarios(ctx, options) {
   const makeStep = (id, label, trigger, result, fallback, after = []) => {
     results.set(id, result);
     const business = describeBusiness(ctx, result);
-    return { id, label, trigger, nodeIds: [...result.nodeIds], conditions: result.trace[0]?.conditions || [], description: [fallback, business.summary].filter(Boolean).join('\n'), business, trace: result.trace, notes: [...result.notes], effects: result.effects, truncated: result.truncated, after };
+    return { id, label, trigger, nodeIds: [...result.nodeIds], conditions: result.trace[0]?.conditions || [], description: [fallback, business.summary].filter(Boolean).join('\n'), business, asyncFlow: result.asyncFlow, trace: result.trace, notes: [...result.notes], effects: result.effects, truncated: result.truncated, after };
   };
   for (const descriptor of roots) {
     const topEvents = descriptor.events.filter(e => !e.meta.containerId && e.meta.event === 'click');
@@ -863,7 +1006,7 @@ export function buildScenarios(ctx, options) {
           const next = branch.start(context, () => branch.event(target, branchInstance, currentAvailability.get(target.id)));
           const continuity = describeContinuity(history, next);
           const resultHandoff = next.resultHandoffs.some(item => history.some(action => action.result.id === item.source.stepId));
-          if (!continuity.fields.length && !resultHandoff && !next.handoffTruncated && !availabilityChanged(availability) && availability.initial !== 'blocked') { cleanup(); continue; }
+          if (!continuity.fields.length && !resultHandoff && !objectHistoryMatters(history, next) && !next.handoffTruncated && !availabilityChanged(availability) && availability.initial !== 'blocked') { cleanup(); continue; }
           const labels = choices.map(event => `「选择${event.label}」`).join(' → ');
           if (history.some(action => action.result.truncated)) { next.truncated = true; next.notes.add('此前操作的分析已截断，当前衔接亦不完整。'); }
           const step = makeStep(next.id, eventLabel(target), eventTrigger(target), next, `若依次 ${labels}，期间没有其他操作，再「${eventLabel(target)}」。`, [history.at(-1).result.id]);
@@ -900,6 +1043,7 @@ export function buildScenarios(ctx, options) {
   }
   ctx.scenarios = scenarios;
   buildResultHandoffs(ctx, results);
+  buildObjectProcesses(ctx, results);
   ctx.integrations = [];
   const routeScenes = new Map(scenarios.filter(s => s.kind === 'route').map(s => [s.entryIds[0], s]));
   for (const scene of scenarios) for (const step of scene.steps) {

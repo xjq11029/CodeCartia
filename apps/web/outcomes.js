@@ -1,6 +1,6 @@
 const KINDS = [['success', '成功响应'], ['rejected', '拒绝或校验结束'], ['waiting', '等待后续处理'], ['exception', '异常或错误响应'], ['returned', '函数返回'], ['unknown', '结果类别未确定']];
 
-export function businessOutcomes(step, { el, button, badge, itemView, viewCode, scopeLabel, limit, more }) {
+export function businessOutcomes(step, { el, button, badge, itemView, viewCode, scopeLabel, limit, more, processView = () => null }) {
   const business = step.business;
   if (!business?.paths) return el('p', { class: 'section-note' }, '这份历史报告没有结果分支记录，重新分析后可阅读。');
   const items = new Map(business.items.map(item => [item.id, item]));
@@ -23,6 +23,7 @@ export function businessOutcomes(step, { el, button, badge, itemView, viewCode, 
             terminal?.values?.length > 0 && el('details', {}, el('summary', {}, '返回字段'), terminal.values.map(value => el('div', { class: 'business-value' }, el('span', {}, value.field), el('code', {}, value.value)))),
             el('p', { class: 'section-note' }, path.detail),
             button('查看此结果的代码 →', () => viewCode(path.nodeIds[0]), 'button text'),
+            processView(path),
             path.itemIds.length > 0 && el('details', { 'data-disclosure': path.id }, el('summary', {}, `此结果前关联的作用 · ${path.itemIds.length} 项`),
               el('p', { class: 'section-note' }, '列出同次调用及子调用中，条件被此结果包含的先前作用；其他条件作用仍在完整步骤中。'),
               path.itemIds.map(id => items.get(id)).filter(Boolean).map(itemView)),
