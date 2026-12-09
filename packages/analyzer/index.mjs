@@ -25,7 +25,7 @@ export async function analyze(options) {
     diagnostic(code, message, fileId, line) { this.diagnostics.push({ code, message, fileId, line }); }
   };
   extract(ctx); extractVue(ctx); connectHttp(ctx, options); buildScenarios(ctx, options);
-  const comparisonScope = { analyzerVersion: 'preview-static/6', entries: [...new Set(options.entries || [])].sort(), connections: [...new Set(options.connections || [])].sort(), apiPrefix: options.apiPrefix || '' };
+  const comparisonScope = { analyzerVersion: 'preview-static/7', entries: [...new Set(options.entries || [])].sort(), connections: [...new Set(options.connections || [])].sort(), apiPrefix: options.apiPrefix || '' };
   const fingerprint = hash(JSON.stringify([ctx.files.map(file => [file.id, file.hash]), options])).slice(0, 20);
   return { schemaVersion: 'codecartia-preview/1', snapshotId: `${new Date().toISOString().replace(/[:.]/g, '-')}-${fingerprint}`, createdAt: new Date().toISOString(), origin: 'static', sourceScanVersion: SOURCE_SCAN_VERSION, comparisonScope, projects: ctx.projects, files: ctx.files, nodes: ctx.nodes, edges: ctx.edges, scenarios: ctx.scenarios, integrations: ctx.integrations, resources: ctx.resources, connections: ctx.connections, diagnostics: ctx.diagnostics,
     resultHandoffs: ctx.resultHandoffs,

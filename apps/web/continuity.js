@@ -50,6 +50,6 @@ export function businessContinuity(step, scenario, { el, button, viewCode, viewS
           button('查看这次操作的代码依据', () => viewCode(change.stepId, change.nodeIds[0] || field.fieldId), 'button text'))))
           : button('查看前一步依据', () => viewCode(step.continuity.previousStepId, field.nodeIds[0] || field.fieldId), 'button text'))),
       more(`handoff-fields-${step.id}`, fields.length, 4, '项字段衔接'))
-      : el('p', { class: 'section-note' }, '本次未记录从此前操作直接传入的字段；可分别核对前序操作与当前代码。'),
+      : el('p', { class: 'section-note' }, '本次未记录可编辑表单字段的直接衔接；其他状态影响见当前步骤的分析依据。'),
     el('p', { class: 'section-note' }, '字段取值和写入来源是有限静态结果，不代表这些操作已发生或业务已完成。'));
 }

@@ -153,6 +153,62 @@ check('操作可用条件与状态变化均定位同快照的准确步骤', () =
   assert.ok(create.steps.find(step => step.label === '保存').availability.checks.length);
   assert.ok(!view.steps.some(step => step.label === '保存' || step.label === '选择任务模板'));
 });
+check('结果交接两侧请求、返回及场景均有准确步骤依据', () => {
+  assert.ok(report.resultHandoffs?.length, '需要用支持结果交接的分析器重新生成报告');
+  const scenes = new Map(report.scenarios.map(scene => [scene.id, scene]));
+  for (const handoff of report.resultHandoffs) {
+    assert.equal(handoff.resolution, 'candidate');
+    assert.equal(handoff.complete, false);
+    assert.ok(handoff.fields.length && handoff.fields.length <= 40);
+    for (const endpoint of [handoff.source, handoff.target]) {
+      const step = scenes.get(endpoint.scenarioId)?.steps.find(step => step.id === endpoint.stepId);
+      assert.ok(step && step.nodeIds.includes(endpoint.requestNodeId));
+      assert.equal(nodes.get(endpoint.requestNodeId)?.kind, 'http-request');
+      if (endpoint.responseNodeId) assert.ok(step.nodeIds.includes(endpoint.responseNodeId));
+      if (endpoint.routeScenarioId) assert.ok(scenes.get(endpoint.routeScenarioId)?.steps.some(step => step.id === endpoint.routeStepId));
+    }
+    assert.ok(handoff.fields.every(field => Array.isArray(field.sourcePath) && Array.isArray(field.targetPath) && typeof field.known === 'boolean'));
+  }
+});
+check('任务列表分页结果进入后续刷新，编辑详情与更新接口分别保留候选交接', () => {
+  const save = create.steps.find(step => step.label === '保存' && !step.alternativeOf);
+  const refresh = report.resultHandoffs.find(item => item.source.stepId === create.steps[0].id && item.target.stepId === save.id && nodes.get(item.target.requestNodeId)?.meta.path === '/tasks/list');
+  assert.ok(refresh);
+  for (const name of ['pageNum', 'pageSize']) assert.ok(refresh.fields.some(field => field.sourcePath.join('.') === `data.${name}` && field.targetPath.join('.') === name));
+  const editSave = edit.steps.find(step => step.label === '保存' && !step.alternativeOf);
+  const detail = report.resultHandoffs.find(item => item.source.scenarioId === edit.id && item.target.stepId === editSave.id && nodes.get(item.source.requestNodeId)?.meta.path === '/tasks/detail' && nodes.get(item.target.requestNodeId)?.meta.path === '/tasks/update');
+  assert.ok(detail && detail.fields.every(field => field.conditional));
+  assert.ok(!report.resultHandoffs.some(item => item.target.scenarioId === view.id && nodes.get(item.target.requestNodeId)?.meta.path === '/tasks/update'));
+});
+check('接收端字段用途与来源对象均有准确步骤依据，不把普通写入当成实例身份', () => {
+  const steps = new Map(report.scenarios.flatMap(scene => scene.steps.map(step => [step.id, step])));
+  assert.ok(report.resultHandoffs.some(item => item.consumption?.uses.length), '需要用支持对象消费的分析器重新分析');
+  for (const transfer of report.resultHandoffs) {
+    assert.equal(transfer.consumption.complete, false);
+    for (const use of transfer.consumption.uses) {
+      assert.ok(steps.get(transfer.target.stepId)?.nodeIds.includes(use.nodeId));
+      assert.equal(nodes.get(use.nodeId)?.kind, 'storage');
+      if (use.viaNodeId) assert.ok(steps.get(transfer.target.stepId).nodeIds.includes(use.viaNodeId));
+      for (const field of use.fields) {
+        assert.ok(transfer.fields.some(item => JSON.stringify([item.sourcePath, item.targetPath]) === JSON.stringify([field.sourcePath, field.targetPath])));
+        if (field.sourceObject) assert.ok(steps.get(field.sourceObject.stepId)?.nodeIds.includes(field.sourceObject.nodeId));
+        assert.ok(['unverified', 'different-resource', 'conflicting-constraints', 'same-resource-candidate'].includes(field.identity.status));
+        if (field.role === 'write') assert.notEqual(field.identity.status, 'same-resource-candidate');
+      }
+    }
+  }
+});
+check('任务详情回传字段只归入已有更新内容，未知筛选保留未知', () => {
+  const save = edit.steps.find(step => step.label === '保存' && !step.alternativeOf);
+  const transfer = report.resultHandoffs.find(item => item.target.stepId === save.id && nodes.get(item.source.requestNodeId)?.meta.path === '/tasks/detail' && nodes.get(item.target.requestNodeId)?.meta.path === '/tasks/update');
+  const use = transfer?.consumption.uses.find(use => use.resource === 'task' && use.operation === 'update');
+  assert.ok(use);
+  assert.ok(use.selectors.some(item => item.path.join('.') === 'id' && !item.known));
+  assert.ok(use.fields.some(field => field.targetPath.join('.') === 'createTime' && field.storagePath.join('.') === 'createTime' && field.role === 'write'));
+  assert.ok(use.fields.every(field => field.identity.status === 'unverified'));
+  const refresh = report.resultHandoffs.filter(item => nodes.get(item.target.requestNodeId)?.meta.path === '/tasks/list');
+  assert.ok(refresh.length && refresh.every(item => item.consumption.uses.length === 0), '分页参数不作为对象身份字段');
+});
 for (const file of report.files) {
   const project = report.projects.find(p => p.id === file.projectId);
   assert.equal(hash(await fs.readFile(path.join(project.root, file.path), 'utf8')), file.hash, `源码变化需重新分析：${file.path}`);

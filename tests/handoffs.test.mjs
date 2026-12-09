@@ -62,7 +62,9 @@ test('an opaque record identifier crosses API scenarios through a choice and a l
   assert.equal(report.scenarios.find(scene => scene.id === transfer.source.routeScenarioId).title, 'POST /loans');
   assert.equal(report.scenarios.find(scene => scene.id === transfer.target.routeScenarioId).title, 'POST /receipts');
   assert.deepEqual(field(transfer, 'loanId').sourcePath, ['loan', 'id']);
-  assert.equal(field(transfer, 'loanId').value, 'row.id');
+  assert.equal(field(transfer, 'loanId').value, 'loan记录.id');
+  assert.equal(field(transfer, 'loanId').known, false);
+  assert.equal(field(transfer, 'stamp').known, true);
   assert.equal(field(transfer, 'stamp').value, '7');
   assert.equal(transfer.resolution, 'candidate');
   assert.equal(transfer.complete, false);
@@ -151,6 +153,15 @@ test('unknown spread replacements keep earlier fields conditional and explicit r
   assert.equal(field(transfersTo(report, afterChoice(report))[0], 'stamp').conditional, true);
   const replaced = await library({ submit: "const payload={...ticket.value,...{loan:0,stamp:7}};await axios.post('/receipts',payload);" });
   assert.equal(replaced.resultHandoffs.length, 0);
+  const assigned = await library({ submit: "const payload=Object.assign({stamp:ticket.value.stamp},unknownObject);await axios.post('/receipts',payload);" });
+  assert.equal(field(transfersTo(assigned, afterChoice(assigned))[0], 'stamp').conditional, true);
+});
+
+test('probing an opaque scalar does not turn its unknown properties into transmitted object fields', async () => {
+  const report = await library({ response: 'res.json({stamp:req.body.code});', choose: "ticket.value=await axios.post('/loans',{code:unknownCode});", submit: "const probe=ticket.value.stamp.length;await axios.post('/receipts',{stamp:ticket.value.stamp});" });
+  const [transfer] = transfersTo(report, afterChoice(report));
+  assert.deepEqual(transfer.fields.map(item => item.sourcePath), [['stamp']]);
+  assert.deepEqual(transfer.fields.map(item => item.targetPath), [['stamp']]);
 });
 
 test('source origin and consumer transfer budgets retain explicit partial coverage', async () => {
@@ -173,6 +184,14 @@ test('a truncated producer marks downstream handoffs as partial even after prepa
   assert.ok(transfersTo(report, next).every(item => item.truncated));
 });
 
+test('a result beyond the source-depth budget remains explicitly unknown even when no complete handoff survives', async () => {
+  const report = await library({ response: 'res.json({a:{b:{c:{d:{e:{f:7}}}}}});', submit: "await axios.post('/receipts',{code:ticket.value.a.b.c.d.e.f});" });
+  const next = afterChoice(report);
+  assert.ok(next);
+  assert.equal(transfersTo(report, next).length, 0);
+  assert.equal(next.resultHandoffCoverage.truncated, true);
+});
+
 const element = (tag, attrs = {}, ...children) => ({ tag, attrs, children: children.flat(Infinity).filter(item => item != null && item !== false) });
 const all = item => item && typeof item === 'object' ? [item, ...item.children.flatMap(all)] : [];
 const text = item => item && typeof item === 'object' ? item.children.map(text).join(' ') : String(item);
@@ -186,6 +205,7 @@ test('the result reader filters exact contexts, paginates fields, renders text s
   const tree = resultHandoffsView(report, selection, ui);
   assert.match(text(tree), /跨场景结果交接/);
   assert.match(text(tree), /\$\.loan\.id/);
+  assert.match(text(tree), /值未确定/);
   assert.match(text(tree), /<img src=x>/);
   assert.ok(!all(tree).some(node => node.tag === 'img'));
   for (const label of ['查看返回结果的代码', '查看传入字段的代码', '打开来源接口场景', '打开接收接口场景']) all(tree).find(node => node.tag === 'button' && text(node) === label).attrs.onclick();

@@ -24,9 +24,18 @@ export type EventAvailability = { initial: AvailabilityStatus; status: Availabil
     history: { stepId: string; nodeIds: string[]; before: string; value: string; beforeStatus: AvailabilityCheckStatus; status: AvailabilityCheckStatus; conditional: boolean }[] }[] };
 export type ResultHandoffCoverage = { complete: false; truncated: boolean; budget: { origins: number; depth: number; values: number; fields: number; transfers: number } };
 export type ResultHandoffEndpoint = { scenarioId: string; stepId: string; requestNodeId: string; requestNumber: number; routeId?: string; routeScenarioId?: string; routeStepId?: string; conditions: string[] };
+/** A captured storage result occurrence; schema keys and row identity remain unverified. */
+export type ResultObjectSource = { id: string; stepId: string; nodeId: string; projectId: string; resource: string; operation: string; path: string[] };
+export type ObjectConsumption = { complete: false; truncated: boolean;
+  budget: { uses: number; fields: number; depth: number; values: number; checks: number };
+  uses: (Invocation & { nodeId: string; projectId: string; resource: string; operation: string; conditions: string[]; viaNodeId?: string; truncated: boolean;
+    selectors: { path: string[]; value: string; known: boolean }[];
+    fields: { sourcePath: string[]; targetPath: string[]; storagePath: string[]; role: 'selector' | 'write' | 'receiver'; value: string; known: boolean; conditional: boolean; sourceObject?: ResultObjectSource;
+      identity: { status: 'unverified' | 'different-resource' | 'conflicting-constraints' | 'same-resource-candidate'; detail: string } }[] })[] };
 /** Identity is a result occurrence in one analysis context, never a database primary key. */
 export type ResultHandoff = { id: string; source: ResultHandoffEndpoint & { id: string; responseNodeId: string; status?: number }; target: ResultHandoffEndpoint;
-  fields: { sourcePath: string[]; targetPath: string[]; value: string; conditional: boolean }[];
+  fields: { sourcePath: string[]; targetPath: string[]; value: string; known: boolean; conditional: boolean; sourceObject?: ResultObjectSource }[];
+  consumption?: ObjectConsumption;
   resolution: 'candidate'; complete: false; truncated: boolean; caveat: string };
 export type Step = { id: string; label: string; description: string; trigger: string; nodeIds: string[]; conditions: string[]; trace: TraceItem[]; effects: Effect[]; notes: string[]; after: string[]; truncated: boolean;
   eventId?: string; availability?: EventAvailability;

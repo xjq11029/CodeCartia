@@ -74,7 +74,7 @@ test('two selections carry ordered values into HTTP, persistence and responses w
   assert.ok(report.edges.every(edge => !edge.contextId || steps.has(edge.contextId)));
   const impact = queryImpact(createImpactIndex(report), { snapshotId: report.snapshotId, target: { kind: 'node', nodeId: forward.business.items.find(item => item.kind === 'write').nodeIds[0] } });
   assert.ok(impact.steps.some(item => item.stepId === forward.id));
-  assert.equal(report.comparisonScope.analyzerVersion, 'preview-static/6');
+  assert.equal(report.comparisonScope.analyzerVersion, 'preview-static/7');
 });
 
 test('object replacement and later leaf overwrite retain only the appropriate current field writers', async () => {

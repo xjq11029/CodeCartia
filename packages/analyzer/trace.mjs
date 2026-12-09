@@ -3,6 +3,7 @@ import { describeBusiness } from './business.mjs';
 import { httpOutcome } from './outcomes.mjs';
 import { CONTINUITY_BUDGET, interactionSequences, describeContinuity, availabilityStatus, describeAvailability, availabilityChanged } from './continuity.mjs';
 import { ResultProvenance, buildResultHandoffs } from './handoffs.mjs';
+import { ObjectConsumption } from './consumption.mjs';
 
 // Bounded abstract interpretation of captured ASTs, never JS evaluation.
 // Values below are analysis values, not objects from the inspected application.
@@ -35,8 +36,9 @@ export class ReaderTrace {
   constructor(ctx) {
     this.ctx = ctx; this.modules = new Map(); this.instances = []; this.active = null; this.setupBudget = 0;
     this.valueIds = new WeakMap(); this.valueSequence = 0; this.readSet = null;
-    this.journal = null; this.frame = null; this.frameSequence = 0;
+    this.journal = null; this.frame = null; this.frameSequence = 0; this.requestContext = null;
     this.provenance = new ResultProvenance(this);
+    this.consumption = new ObjectConsumption(this);
     if (!ctx.traceIndex) {
       const factByStart = new Map();
       for (const node of ctx.nodes) if (node.start !== undefined) {
@@ -82,8 +84,8 @@ export class ReaderTrace {
     if (value.t === 'array') return key === 'length' ? literal(value.items.length) : value.items[Number(key)] ?? unknown(`数组[${key}]`);
     if (value.t === 'row' && key === 'dataValues') return value;
     if (value.props) {
-      if (value.props.has(key)) return value.props.get(key);
-      if (value.t === 'unknown' || value.open) { const child = this.provenance.project(value, key, unknown(`${show(value)}.${key}`)); this.write(value.props, key, child); return child; }
+      if (value.props.has(key)) return this.provenance.recordField(value, key, value.props.get(key));
+      if (value.t === 'unknown' || value.open) { const child = this.provenance.project(value, key, unknown(`${value.recordOrigin ? `${value.recordOrigin.resource}记录` : show(value)}.${key}`)); this.write(value.props, key, child); return child; }
       return undef();
     }
     if (value.t === 'literal' && value.value != null && key === 'length') return literal(String(value.value).length);
@@ -406,7 +408,7 @@ export class ReaderTrace {
       this.business({ kind: 'request', label: `请求 ${fact.meta.method || ''} ${fact.meta.path || fact.label}`, nodeIds: [fact.id], conditions, values: this.values(args[1]), resolution: 'candidate' });
       const matches = this.ctx.httpMatches.get(fact.id) || [];
       const requestNumber = this.active ? ++this.active.httpRequests : 0;
-      if (/^(POST|PUT|PATCH)$/i.test(fact.meta.method || '')) this.provenance.consume(args[1], {
+      if (/^(POST|PUT|PATCH)$/i.test(fact.meta.method || '')) args[1] = this.provenance.consume(args[1], {
         requestNodeId: fact.id, routeId: matches.length === 1 ? matches[0].id : undefined,
         conditions: [...conditions], requestNumber
       }, show);
@@ -414,7 +416,11 @@ export class ReaderTrace {
         const route = matches[0], entry = this.entries.get(route.meta.handlerId), response = { t: 'response', body: unknown('HTTP 响应'), responses: [],
           resultSource: { stepId: this.active.evidenceStepId, requestNodeId: fact.id, routeId: route.id, requestNumber } };
         this.record(route, [...conditions, '端点候选：未完整验证有序中间件'], depth + 1);
-        if (entry) this.invoke(this.function(entry.node, this.module(entry.record)), [object({ body: args[1] || unknown('请求体'), params: unknown('路径参数'), query: unknown('查询参数') }), response, unknown('next')], [...conditions, '端点候选：未完整验证有序中间件'], depth + 2);
+        const previousRequest = this.requestContext;
+        this.requestContext = { requestNumber, stepId: this.active.evidenceStepId };
+        try {
+          if (entry) this.invoke(this.function(entry.node, this.module(entry.record)), [object({ body: args[1] || unknown('请求体'), params: unknown('路径参数'), query: unknown('查询参数') }), response, unknown('next')], [...conditions, '端点候选：未完整验证有序中间件'], depth + 2);
+        } finally { this.requestContext = previousRequest; }
         // An early response in a returning branch is not the mutable state of
         // the continuing branch, but it remains a possible HTTP result.
         return response.responses.length ? response.responses.map(item => item.body).reduce((a, b) => this.join(a, b)) : response.body;
@@ -431,10 +437,15 @@ export class ReaderTrace {
       if (this.active && storageFact) {
         const isWrite = /^(create|bulkCreate|update|destroy|save|upsert)$/.test(operation);
         const fields = value => [...(value?.props || [])].filter(([, v]) => v.t === 'literal' && v.value !== undefined).map(([field, value]) => ({ field, value: value.value }));
-        this.active.effects.push({ nodeId: storageFact.id, resource, projectId: storageFact.projectId, operation, write: isWrite, fields: fields(isWrite ? args[0] : this.get(args[0], 'where')), conditions: [...conditions] });
-        this.business({ kind: isWrite ? 'write' : 'read', label: `${isWrite ? operation === 'destroy' ? '删除' : /create/i.test(operation) ? '创建' : '更新' : '读取'} ${resource} 记录`, nodeIds: [storageFact.id], conditions, values: this.values(isWrite ? args[0] : this.get(args[0], 'where')), resolution: conditions.some(c => c.includes('端点候选')) ? 'candidate' : 'static' });
+        const input = isWrite ? args[0] : operation === 'findByPk' ? object({ '<primary-key>': args[0] }) : args[0]?.props?.get('where');
+        this.active.effects.push({ nodeId: storageFact.id, resource, projectId: storageFact.projectId, operation, write: isWrite, fields: fields(input), conditions: [...conditions] });
+        this.business({ kind: isWrite ? 'write' : 'read', label: `${isWrite ? operation === 'destroy' ? '删除' : /create/i.test(operation) ? '创建' : '更新' : '读取'} ${resource} 记录`, nodeIds: [storageFact.id], conditions, values: this.values(input), resolution: conditions.some(c => c.includes('端点候选')) ? 'candidate' : 'static' });
       }
-      const row = { t: 'row', resource, open: true, props: new Map(/^(create|bulkCreate)$/.test(operation) ? args[0]?.props || [] : []) };
+      const selection = this.consumption.storage(storageFact, receiver, args, conditions, show);
+      const recordOrigin = storageFact && this.active && /^(create|findOne|findByPk|findAll|findAndCountAll)$/.test(operation)
+        ? { id: `${this.active.evidenceStepId}:storage:${++this.active.storageCalls}`, stepId: this.active.evidenceStepId, nodeId: storageFact.id, projectId: storageFact.projectId, resource, operation, path: [] }
+        : receiver?.recordOrigin;
+      const row = { t: 'row', resource, open: true, props: new Map(/^(create|bulkCreate)$/.test(operation) ? args[0]?.props || [] : []), recordOrigin, selection };
       if (operation === 'findAll') return { t: 'unknown', text: `${resource} 查询结果集合`, props: new Map(), item: row };
       if (operation === 'findAndCountAll') return object({ count: unknown('总数'), rows: { t: 'unknown', text: `${resource} 查询结果集合`, props: new Map(), item: row } });
       return row;
@@ -473,7 +484,15 @@ export class ReaderTrace {
       if (env.instance && builtin === 'onMounted') env.instance.lifecycles.push({ fn: args[0], fact });
       return undef();
     }
-    if (callee === 'Object.assign') { for (const source of args.slice(1)) for (const [key] of source?.props || []) this.put(args[0], key, this.get(source, key), fact); return args[0]; }
+    if (callee === 'Object.assign') {
+      for (const source of args.slice(1)) {
+        if (source?.t === 'unknown' || source?.open) for (const [key, previous] of args[0]?.props || []) {
+          if (!source.props?.has(key)) this.put(args[0], key, this.join(previous, unknown('合并对象可能覆盖此字段')), fact);
+        }
+        for (const [key] of source?.props || []) this.put(args[0], key, this.get(source, key), fact);
+      }
+      return args[0];
+    }
     if (callee === 'Object.keys') return args[0]?.t === 'object' && !args[0].open ? array([...args[0].props.keys()].map(literal)) : unknown('对象字段集合');
     if (callee === 'Object.entries') return unknown('对象条目集合');
     if (callee === 'Array.isArray') return args[0]?.t === 'array' ? literal(true) : args[0]?.t === 'unknown' ? unknown(callee) : literal(false);
@@ -643,7 +662,9 @@ export class ReaderTrace {
   }
   start(id, action, evidenceStepId = id) {
     const previous = this.active;
-    this.active = { id, evidenceStepId, trace: [], nodeIds: new Set(), notes: new Set(), effects: [], business: [], resultHandoffs: [], httpRequests: 0, handoffTruncated: false, changed: new Set(), written: new Set(), reads: new Set(), writeEvidence: new Map(), calls: 0, truncated: false };
+    this.active = { id, evidenceStepId, trace: [], nodeIds: new Set(), notes: new Set(), effects: [], business: [], resultHandoffs: [], httpRequests: 0, handoffTruncated: false,
+      consumptionIndex: new Map(), consumptionChecks: 0, consumptionTruncated: false, storageCalls: 0,
+      changed: new Set(), written: new Set(), reads: new Set(), writeEvidence: new Map(), calls: 0, truncated: false };
     try { action(); } catch (error) {
       if (error instanceof TraceThrow) this.active.notes.add('此入口的已展开路径抛出异常；外层处理与失败前写入是否回滚仍需核对。');
       else { this.active.notes.add(`局部展开中断：${error.message}`); this.active.truncated = true; }
@@ -842,7 +863,7 @@ export function buildScenarios(ctx, options) {
           const next = branch.start(context, () => branch.event(target, branchInstance, currentAvailability.get(target.id)));
           const continuity = describeContinuity(history, next);
           const resultHandoff = next.resultHandoffs.some(item => history.some(action => action.result.id === item.source.stepId));
-          if (!continuity.fields.length && !resultHandoff && !availabilityChanged(availability) && availability.initial !== 'blocked') { cleanup(); continue; }
+          if (!continuity.fields.length && !resultHandoff && !next.handoffTruncated && !availabilityChanged(availability) && availability.initial !== 'blocked') { cleanup(); continue; }
           const labels = choices.map(event => `「选择${event.label}」`).join(' → ');
           if (history.some(action => action.result.truncated)) { next.truncated = true; next.notes.add('此前操作的分析已截断，当前衔接亦不完整。'); }
           const step = makeStep(next.id, eventLabel(target), eventTrigger(target), next, `若依次 ${labels}，期间没有其他操作，再「${eventLabel(target)}」。`, [history.at(-1).result.id]);
