@@ -17,6 +17,7 @@ export async function createReaderServer({ report, options, analyze, saveReport 
     return [...summaries.values()].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '') || b.snapshotId.localeCompare(a.snapshotId));
   };
   const assets = new Map();
+  assets.set('/business-catalogue.js', { text: await fs.readFile(new URL('../web/business-catalogue.js', import.meta.url), 'utf8'), type: 'text/javascript' });
   assets.set('/impact-export.mjs', { text: await fs.readFile(new URL('../../packages/query/impact-export.mjs', import.meta.url), 'utf8'), type: 'text/javascript' });
   assets.set('/source-diff.mjs', { text: await fs.readFile(new URL('../../packages/query/source-diff.mjs', import.meta.url), 'utf8'), type: 'text/javascript' });
   assets.set('/comparison.js', { text: await fs.readFile(new URL('../web/comparison.js', import.meta.url), 'utf8'), type: 'text/javascript' });
@@ -28,6 +29,7 @@ export async function createReaderServer({ report, options, analyze, saveReport 
   assets.set('/processes.js', { text: await fs.readFile(new URL('../web/processes.js', import.meta.url), 'utf8'), type: 'text/javascript' });
   assets.set('/scene-process.js', { text: await fs.readFile(new URL('../web/scene-process.js', import.meta.url), 'utf8'), type: 'text/javascript' });
   assets.set('/async-flow.js', { text: await fs.readFile(new URL('../web/async-flow.js', import.meta.url), 'utf8'), type: 'text/javascript' });
+  assets.set('/component-events.js', { text: await fs.readFile(new URL('../web/component-events.js', import.meta.url), 'utf8'), type: 'text/javascript' });
   for (const [url, file, type] of [['/', '../web/index.html', 'text/html'], ['/app.js', '../web/app.js', 'text/javascript'], ['/styles.css', '../web/styles.css', 'text/css'], ['/impact.mjs', '../../packages/query/impact.mjs', 'text/javascript'], ['/snapshot-diff.mjs', '../../packages/query/snapshot-diff.mjs', 'text/javascript']]) assets.set(url, { text: await fs.readFile(new URL(file, import.meta.url), 'utf8'), type });
   const server = http.createServer(async (req, res) => {
     const json = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(body)); };

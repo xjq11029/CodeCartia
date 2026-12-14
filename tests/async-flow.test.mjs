@@ -36,6 +36,7 @@ test('await separates Axios rejection from normal continuation and preserves the
   const [call] = result.calls, rejected = call.results.find(item => item.settlement === 'rejected'), fulfilled = call.results.find(item => item.settlement === 'fulfilled');
   assert.equal(call.policy, 'axios-default');
   assert.equal(rejected.status, 409); assert.equal(fulfilled.status, 201);
+  assert.equal('clientResults' in rejected, false);
   assert.ok(rejected.observers.some(item => item.mode === 'catch'));
   assert.ok(rejected.continuations.some(row => source(result, row)?.includes('error.response.data.reason')));
   assert.ok(!rejected.continuations.some(row => source(result, row)?.includes('state.value=r.data.ticket')));
@@ -119,14 +120,66 @@ test('unknown status and custom status/interceptor policies retain both possibil
   for (const options of [
     { handler: "res.status(req.body.status).json({ticket:71});" },
     { handler: "res.status(302).json({location:'/other'});" },
-    { setup: 'axios.defaults.validateStatus = status => true;' },
-    { setup: 'axios.interceptors.response.use(value=>value.data);' }
+    { setup: 'axios.defaults.validateStatus = status => true;' }
   ]) {
     const result = await inspect("try{await axios.post('/reserve',{denied:true});state.value='continued';}catch(e){state.value='caught';}", options);
     assert.deepEqual(values(result), ['"continued"', '"caught"']);
     assert.deepEqual(new Set(result.calls[0].results.map(row => row.settlement)), new Set(['fulfilled', 'rejected']));
     if (options.setup) assert.equal(result.calls[0].policy, 'unknown');
   }
+  const intercepted = await inspect("try{await axios.post('/reserve',{denied:true});state.value='continued';}catch(e){state.value='caught';}", {
+    setup: 'axios.interceptors.response.use(value=>value);'
+  });
+  assert.deepEqual(values(intercepted), ['"caught"']);
+  assert.equal(intercepted.calls[0].policy, 'axios-default');
+});
+
+test('one response interceptor transforms the awaited result and exposes its registration and handler facts', async () => {
+  const result = await inspect('const response=await axios.post(\'/reserve\',{});state.value=response.ticket;', {
+    setup: 'axios.interceptors.response.use(response=>response.data);',
+    handler: 'res.status(201).json({ticket:71});'
+  });
+  assert.deepEqual(values(result), ['71']);
+  const call = result.calls[0];
+  assert.equal(call.clientProcessing.status, 'modeled');
+  assert.deepEqual(call.clientProcessing.registrations.map(item => item.registrationOrder), [1]);
+  assert.equal(call.clientProcessing.registrations[0].fulfilledNodeId != null, true);
+  assert.equal(call.results[0].clientResults[0].settlement, 'fulfilled');
+  assert.match(call.results[0].clientResults[0].value, /ticket: 71/);
+});
+
+test('a source-defined business error code can reject the response and reach the actual caller catch', async () => {
+  const result = await inspect("try{const response=await axios.post('/reserve',{});state.value=response.ticket;}catch(error){state.value=error.reason;}", {
+    setup: 'axios.interceptors.response.use(response=>{if(response.data.code===409)return Promise.reject(response.data);return response.data.data;});',
+    handler: "res.status(200).json({code:409,reason:'occupied',data:{ticket:71}});"
+  });
+  assert.deepEqual(values(result), ['\"occupied\"']);
+  const call = result.calls[0];
+  assert.equal(call.results[0].settlement, 'fulfilled');
+  assert.equal(call.results[0].clientResults[0].settlement, 'rejected');
+  assert.ok(call.results[0].continuations.some(row => source(result, row)?.includes('state.value=error.reason')));
+  assert.ok(!call.results[0].continuations.some(row => source(result, row)?.includes('state.value=response.ticket')));
+});
+
+test('a response interceptor throw becomes a caller rejection without inventing a fulfilled result', async () => {
+  const result = await inspect("try{const response=await axios.post('/reserve',{});state.value=response.ticket;}catch(error){state.value=error.reason;}", {
+    setup: 'axios.interceptors.response.use(response=>{if(response.data.code===409)throw response.data;return response.data.data;});',
+    handler: "res.status(200).json({code:409,reason:'occupied',data:{ticket:71}});"
+  });
+  assert.deepEqual(values(result), ['"occupied"']);
+  assert.equal(result.calls[0].results[0].clientResults[0].settlement, 'rejected');
+});
+
+test('multiple response interceptors remain unknown instead of assuming their execution order', async () => {
+  const result = await inspect("const response=await axios.post('/reserve',{});state.value=response.ticket;", {
+    setup: 'axios.interceptors.response.use(response=>response.data);axios.interceptors.response.use(data=>data.ticket);',
+    handler: 'res.status(201).json({ticket:71});'
+  });
+  const call = result.calls[0];
+  assert.equal(call.clientProcessing.status, 'unknown');
+  assert.ok(call.clientProcessing.reasons.some(reason => reason.includes('执行顺序尚未核验')));
+  assert.deepEqual(call.clientProcessing.registrations.map(item => item.registrationOrder), [1, 2]);
+  assert.notDeepEqual(values(result), ['71']);
 });
 
 test('HTTP 202 continues the caller but remains a pending business outcome', async () => {
@@ -137,7 +190,9 @@ test('HTTP 202 continues the caller but remains a pending business outcome', asy
 });
 
 test('unknown response wrappers retain both nullish alternatives and conditional field provenance', async () => {
-  const result = await inspect("const r=await axios.post('/reserve',{});const data=r.data??r;await axios.post('/follow',{ticket:data.ticket});", { setup: 'axios.interceptors.response.use(value=>value);' });
+  const result = await inspect("const r=await axios.post('/reserve',{});const data=r.data??r;await axios.post('/follow',{ticket:data.ticket});", {
+    setup: 'axios.interceptors.response.use(value=>value);axios.interceptors.response.use(value=>value);'
+  });
   const transfers = result.report.resultHandoffs.filter(item => item.target.stepId === result.step.id);
   assert.ok(transfers.some(item => item.fields.some(field => field.sourcePath.join('.') === 'ticket' && field.targetPath.join('.') === 'ticket' && field.conditional && !field.known)));
 });
@@ -183,4 +238,22 @@ test('async reader keeps result scope, safe text, historical unknowns and exact 
   assert.match(text(tree), /<img src=x/); assert.ok(!all(tree).some(node => node.tag === 'img'));
   assert.match(text(tree), /仅部分展开/);
   assert.match(text(asyncFlowView(result.report, result.scene, { id: 'old' }, ui)), /历史报告未记录/);
+});
+
+test('async reader shows modeled client transformations, unknown interceptor ordering and exact source links', async () => {
+  const result = await inspect('const response=await axios.post(\'/reserve\',{});state.value=response.ticket;', {
+    setup: 'axios.interceptors.response.use(response=>response.data);',
+    handler: 'res.status(201).json({ticket:71});'
+  });
+  const navigations = [], limits = {}, ui = { el: element, button: (label, onclick) => element('button', { onclick }, label),
+    viewCode: (...args) => navigations.push(args), limit: (key, count) => limits[key] || count,
+    more: (key, total, count) => total > (limits[key] || count) ? element('button', { onclick: () => limits[key] = total }, '继续展开') : null };
+  const tree = asyncFlowView(result.report, result.scene, result.step, ui);
+  assert.match(text(tree), /客户端响应处理/);
+  assert.match(text(tree), /客户端处理后结果/);
+  const link = all(tree).find(node => node.tag === 'button' && text(node) === '查看拦截器成功处理代码');
+  assert.ok(link); link.attrs.onclick();
+  assert.equal(navigations[0][0], result.scene.id);
+  assert.equal(navigations[0][1], result.step.id);
+  assert.ok(result.step.nodeIds.includes(navigations[0][2]));
 });

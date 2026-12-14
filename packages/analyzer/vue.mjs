@@ -1,13 +1,16 @@
 import { parse } from '@vue/compiler-sfc';
+import { createUITextReader } from './ui-text.mjs';
 
 const camel = value => value.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 const words = node => (node.children || []).map(child => child.type === 2 ? child.content : child.type === 1 ? words(child) : '').join(' ').replace(/\s+/g, ' ').trim();
 export function extractVue(ctx) {
   ctx.vue = new Map();
+  const readText = createUITextReader(ctx);
   for (const file of ctx.files.filter(file => file.path.endsWith('.vue'))) {
     const result = parse(file.text, { filename: file.path });
     const template = result.descriptor.template;
     if (!template?.ast) continue;
+    const texts = node => (node.children || []).flatMap(child => child.type === 5 ? [readText(file, child.content.content)].filter(Boolean) : child.type === 1 ? texts(child) : []);
     const imports = ctx.nodes.filter(node => node.fileId === file.id && node.kind === 'import' && node.meta.targetFileId?.endsWith('.vue'));
     const components = new Map(imports.flatMap(node => [[node.meta.local, node.meta.targetFileId], [node.meta.local.replace(/[A-Z]/g, c => '-' + c.toLowerCase()).replace(/^-/, ''), node.meta.targetFileId]]));
     const descriptor = { file, components: [], events: [], fields: [], bindings: [], containers: [], refs: [] };
@@ -62,21 +65,23 @@ export function extractVue(ctx) {
           if (prop.name === 'model') model = prop.exp?.content;
         }
       }
-      ownLabel = attrs.label || fieldLabel;
-      const local = { tag: node.tag, attrs, props, model, containerId, disabled, guardSources };
+      const translated = readText(file, props.label || props.placeholder) || texts(node)[0];
+      ownLabel = attrs.label || (props.label && translated?.label) || fieldLabel;
+      const local = { tag: node.tag, attrs, props, model, containerId, disabled, guardSources, labelEvidence: translated };
       if (['el-dialog', 'el-drawer', 'dialog'].includes(node.tag)) {
         const fact = add(node, 'ui-container', attrs.title || props.title || node.tag, local, conditions);
         descriptor.containers.push(fact); containerId = fact.id; local.containerId = containerId;
       }
       if (attrs.ref) descriptor.refs.push({ name: attrs.ref, tag: node.tag, model: props.model || model, rules: props.rules, containerId });
+      let componentNode;
       if (components.has(node.tag)) {
-        const fact = add(node, 'component', node.tag, { ...local, componentFileId: components.get(node.tag), ref: attrs.ref }, conditions);
-        descriptor.components.push(fact);
+        componentNode = add(node, 'component', node.tag, { ...local, componentFileId: components.get(node.tag), ref: attrs.ref }, conditions);
+        descriptor.components.push(componentNode);
       }
-      if (model && !['el-dialog', 'el-drawer'].includes(node.tag)) descriptor.fields.push(add(node, 'form-field', ownLabel || attrs.placeholder || model, { ...local, model, label: ownLabel }, conditions));
+      if (model && !['el-dialog', 'el-drawer'].includes(node.tag)) descriptor.fields.push(add(node, 'form-field', ownLabel || attrs.placeholder || translated?.label || model, { ...local, model, label: ownLabel }, conditions));
       for (const event of events) {
-        const label = ownLabel || words(node) || attrs.title || attrs['aria-label'] || `${node.tag} ${event.event}`;
-        descriptor.events.push(add(node, 'ui-event', label, { ...local, ...event, handler: event.expression, containerId }, conditions));
+        const label = ownLabel || words(node) || attrs.title || attrs['aria-label'] || translated?.label || `${node.tag} ${event.event}`;
+        descriptor.events.push(add(node, 'ui-event', label, { ...local, ...event, handler: event.expression, containerId, componentNodeId: componentNode?.id }, conditions));
       }
       for (const [name, expression] of Object.entries(props)) if (['data', 'visible', 'disabled'].includes(name)) descriptor.bindings.push(add(node, 'render-binding', `${node.tag}.${name} ← ${expression}`, { ...local, name, expression }, conditions));
       visitChildren(node, conditions, ownLabel, containerId, disabled, guardSources);

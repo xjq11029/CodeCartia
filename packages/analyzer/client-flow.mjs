@@ -110,6 +110,7 @@ export class ClientFlow {
     const responses = client.props.get('response'), requests = client.props.get('request');
     if (requests?.t !== 'array' || requests.items.length) reasons.push('请求拦截器可能改变请求与状态策略，尚未核验');
     if (responses?.t !== 'array') reasons.push('响应拦截器的登记或移除顺序未确定');
+    if (responses?.t === 'array' && responses.items.length > 1) reasons.push('多个响应拦截器的执行顺序尚未核验');
     if (client.props.has('unknown')) reasons.push('存在未解析的客户端变更');
     // Unvisited mutations are not silently ignored. Unknown targets remain a
     // conservative project boundary; resolved unrelated instances stay separate.
@@ -127,7 +128,7 @@ export class ClientFlow {
     const runtime = this.runtime, initialRefs = runtime.asyncFlow.variants(promise).flatMap(item => item.refs || []);
     const call = runtime.active?.asyncCalls.find(call => initialRefs.some(ref => ref.callId === call.id));
     if (call) call.clientProcessing = { status: policy.known ? 'modeled' : 'unknown', reasons: policy.reasons,
-      registrations: policy.handlers.map((handler, index) => ({ order: index + 1, nodeId: handler.fact?.id,
+      registrations: policy.handlers.map((handler, index) => ({ registrationOrder: index + 1, nodeId: handler.fact?.id,
         fulfilledNodeId: handler.args[0]?.fact?.id, rejectedNodeId: handler.args[1]?.fact?.id })), budget: { ...CLIENT_BUDGET } };
     if (!policy.known) return promise;
     let output = promise;
@@ -136,7 +137,7 @@ export class ClientFlow {
       output = runtime.asyncFlow.chain(output, 'then', handler.args, conditions, env, depth + 1, handler.fact, false,
         `响应拦截器 #${index + 1}`);
     }
-    if (call) for (const result of call.results) result.clientResults = runtime.asyncFlow.variants(output)
+    if (call && policy.handlers.length) for (const result of call.results) result.clientResults = runtime.asyncFlow.variants(output)
       .filter(item => item.refs?.some(ref => ref.resultId === result.id))
       .map(item => ({ settlement: item.kind, value: show(item.value), conditions: item.conditions }));
     return output;

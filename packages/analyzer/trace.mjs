@@ -7,6 +7,7 @@ import { ObjectConsumption } from './consumption.mjs';
 import { ObjectProcessTrace, buildObjectProcesses, objectHistoryMatters } from './processes.mjs';
 import { AsyncFlow, TraceThrow, ASYNC_BUDGET } from './async-flow.mjs';
 import { ClientFlow } from './client-flow.mjs';
+import { hash } from './workspace.mjs';
 
 // Bounded abstract interpretation of captured ASTs, never JS evaluation.
 // Values below are analysis values, not objects from the inspected application.
@@ -18,6 +19,7 @@ const undef = () => literal(undefined);
 const truth = value => value?.t === 'literal' ? Boolean(value.value) : ['object', 'array', 'function', 'ref', 'model', 'row', 'form', 'namespace', 'promise'].includes(value?.t) ? true : undefined;
 const show = (value, depth = 0) => value?.t === 'literal' ? JSON.stringify(value.value) ?? 'undefined' : value?.t === 'unknown' ? value.text : value?.t === 'function' ? value.fact?.label || '回调' : value?.t === 'object' && depth < 1 ? `{ ${[...value.props].slice(0, 8).map(([key, item]) => `${key}: ${show(item, depth + 1)}`).join(', ')}${value.props.size > 8 ? ', …' : ''} }` : value?.t || '未知';
 const clean = value => value.replaceAll('?.', '.').replaceAll('!', '').replace(/\s+/g, '');
+export const COMPONENT_EVENT_BUDGET = Object.freeze({ events: 32, pathNodes: 160 });
 class Environment {
   constructor(parent, record, instance) { this.parent = parent; this.record = record || parent?.record; this.instance = instance || parent?.instance; this.runtime = parent?.runtime; this.values = new Map(); }
   get(name) {
@@ -451,6 +453,7 @@ export class ReaderTrace {
     const fact = this.fact(node, env);
     const args = node.arguments.map(arg => this.eval(arg, env, conditions, depth + 1));
     this.record(fact, conditions, depth);
+    if (fn?.t === 'vue-emitter') return this.emitComponentEvent(fn, args, conditions, depth, fact);
     if (receiver?.t === 'axios-manager') return this.clientFlow.registration(receiver, member, args, node, env, fact);
     if ((receiver?.t === 'axios-client' && member === 'create') || fn?.client && fn.name === 'create') {
       const keyNode = ts.isVariableDeclaration(node.parent) ? node.parent.name : node;
@@ -556,8 +559,14 @@ export class ReaderTrace {
       const target = this.ctx.resolveFile(env.record.file.id, args[0].value), record = target && this.ctx.script.records.get(target.id);
       return record ? record.exports.has('default') ? this.export(record, 'default') : { t: 'namespace', record } : this.clientFlow.external(args[0].value, 'default', env.record);
     }
-    const builtin = fn.t === 'external' && fn.library === 'vue' ? fn.name : ['defineProps', 'withDefaults', 'defineExpose'].includes(callee) && env.instance ? callee : '';
+    const builtin = fn.t === 'external' && fn.library === 'vue' ? fn.name : ['defineProps', 'defineEmits', 'withDefaults', 'defineExpose'].includes(callee) && env.instance ? callee : '';
     if (builtin === 'defineProps') return env.instance?.props || object({}, true);
+    if (builtin === 'defineEmits') {
+      const declared = args[0]?.t === 'array'
+        ? args[0].items.every(item => item.t === 'literal' && typeof item.value === 'string') ? args[0].items.map(item => item.value) : null
+        : args[0]?.t === 'object' && !args[0].open ? [...args[0].props.keys()] : null;
+      return { t: 'vue-emitter', instance: env.instance, declarationFact: fact, declaredEvents: declared };
+    }
     if (builtin === 'withDefaults') { const result = object(Object.fromEntries(args[1]?.props || [])); for (const [key, value] of args[0]?.props || []) result.props.set(key, value); return result; }
     if (['ref', 'shallowRef'].includes(builtin)) return { t: 'ref', value: args[0] || undef() };
     if (['reactive', 'shallowReactive', 'readonly'].includes(builtin)) return args[0] || object();
@@ -647,6 +656,92 @@ export class ReaderTrace {
     }
     if (this.active && ['setInterval', 'setTimeout'].includes(callee)) this.active.notes.add(`${callee} 注册后等待独立触发，不在当前调用中立即执行回调。`);
     return unknown(this.text(node, env).slice(0, 180));
+  }
+  emitComponentEvent(emitter, args, conditions, depth, fact) {
+    const eventName = args[0];
+    if (eventName?.t !== 'literal' || typeof eventName.value !== 'string') {
+      this.active?.notes.add('子组件通过 defineEmits 发出的事件名不是静态字符串；父级监听和处理结果保留未知。');
+      return undef();
+    }
+    const child = emitter.instance, parent = child?.parent, component = child?.component;
+    if (!this.active || !parent || !component) return undef();
+    if (emitter.declarationFact) this.record(emitter.declarationFact, conditions, depth, '此组件通过 defineEmits 声明事件发送入口', 'component-event-source');
+    if (emitter.declaredEvents && !emitter.declaredEvents.includes(eventName.value)) {
+      this.active.notes.add('事件「' + eventName.value + '」不在当前组件可静态确认的 defineEmits 声明中；不连接父级监听。');
+      return undef();
+    }
+    const listeners = parent.descriptor.events.filter(listener => listener.meta.componentNodeId === component.id && listener.meta.event === eventName.value);
+    if (listeners.length !== 1) {
+      this.active.notes.add(listeners.length ? '子组件发出的「' + eventName.value + '」在当前使用位置对应多个父级监听；不展开有歧义的处理器。'
+        : '子组件发出的「' + eventName.value + '」在当前使用位置没有静态同名父级监听。');
+      return undef();
+    }
+    const listener = listeners[0];
+    const declaration = emitter.declaredEvents ? '' : ' defineEmits 声明未静态列出';
+    const guard = '组件事件候选：子组件发出「' + eventName.value + '」时连接到此使用位置的父级监听；' + declaration + '框架运行时调用与完整次序未核验';
+    const eventConditions = [...conditions, guard];
+    if (this.active.componentEventHandoffs.length >= COMPONENT_EVENT_BUDGET.events) {
+      this.active.truncated = true;
+      this.active.notes.add('组件事件交接达到有界展开上限；未展开的事件结果保持未知。');
+      return undef();
+    }
+    const componentEventId = `${this.active.evidenceStepId}:component-event:${++this.active.componentEventSequence}`;
+    const traceStart = this.active.trace.length;
+    const businessStart = this.active.business.length;
+    this.record(listener, eventConditions, depth + 1, '接收子组件事件「' + eventName.value + '」', 'component-event-listener');
+    if (fact) this.ctx.addEdge(fact.id, listener.id, 'emits', '子组件事件「' + eventName.value + '」连接到此使用位置的监听', [
+      { fileId: fact.fileId, line: fact.line, endLine: fact.endLine },
+      { fileId: listener.fileId, line: listener.line, endLine: listener.endLine }
+    ], guard, 'candidate', this.active.evidenceStepId);
+    const payload = args.slice(1);
+    this.business({ kind: 'field', label: '向父组件发出事件「' + eventName.value + '」', detail: '父级监听按当前组件使用位置匹配；事件传递及处理顺序仍是静态候选。',
+      nodeIds: [fact?.id, listener.id].filter(Boolean), eventHandoff: fact ? { sourceNodeId: fact.id, listenerNodeId: listener.id } : undefined, componentEventId,
+      conditions: eventConditions, values: payload.flatMap(value => this.values(value)), resolution: 'candidate' });
+    const handoff = { id: componentEventId, event: eventName.value, sourceNodeId: fact?.id, listenerNodeId: listener.id,
+      useNodeId: component.id, sourceComponentFileId: child.descriptor.file.id, listenerComponentFileId: parent.descriptor.file.id,
+      conditions: eventConditions, payload: payload.flatMap(value => this.values(value)), targetNodeIds: [], truncated: false };
+    this.active.componentEventHandoffs.push(handoff);
+    if (!listener.meta.expression) {
+      this.active.notes.add('父级存在「' + eventName.value + '」监听，但没有可解析的处理表达式。');
+      handoff.truncated = true;
+      return undef();
+    }
+    const handlerEnv = new Environment(parent.env);
+    handlerEnv.set('$event', payload.length ? payload[0] : undef(), true);
+    const handler = this.expression(listener.meta.expression, handlerEnv, eventConditions, depth + 1);
+    if (handler?.t === 'function') {
+      const isAsync = handler.node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword);
+      const awaited = false;
+      const previousCompletion = this.completionUncertain;
+      this.completionUncertain ||= isAsync && !awaited;
+      try {
+        if (isAsync && !awaited) {
+          const previousDeferred = this.deferredWrites;
+          const deferred = { allowed: this.mutableOwners(handlerEnv), changes: new Map(), yielded: false };
+          this.deferredWrites = deferred;
+          try { this.branchValue(this.invoke(handler, payload, eventConditions, depth + 1, listener)); }
+          finally {
+            this.deferredWrites = previousDeferred;
+            for (const [owner, slots] of deferred.changes) for (const [key, beforeValue] of slots) {
+              const afterValue = owner instanceof Map ? owner.get(key) : owner[key];
+              this.write(owner, key, this.join(beforeValue || undef(), afterValue || undef()));
+            }
+          }
+        } else this.invoke(handler, payload, eventConditions, depth + 1, listener);
+      }
+      finally { this.completionUncertain = previousCompletion; }
+    }
+    for (const item of this.active.business.slice(businessStart)) {
+      if (!item.componentEventId) item.componentEventId = componentEventId;
+      item.resolution = 'candidate';
+      item.conditions = [...new Set([...item.conditions, guard])];
+    }
+    const pathNodeIds = [...new Set(this.active.trace.slice(traceStart).map(item => item.nodeId).filter(Boolean))];
+    handoff.targetNodeIds = pathNodeIds.filter(id => id !== listener.id).slice(0, COMPONENT_EVENT_BUDGET.pathNodes);
+    const targetPathNodeIds = pathNodeIds.filter(id => id !== listener.id);
+    handoff.truncated = targetPathNodeIds.length > handoff.targetNodeIds.length || this.active.truncated;
+    if (targetPathNodeIds.length > handoff.targetNodeIds.length) this.active.notes.add('组件事件后续处理事实达到路径预算；未取得的去向保持未知。');
+    return undef();
   }
   invoke(fn, args = [], conditions = [], depth = 0, callsite) {
     if (fn?.t !== 'function') return unknown('未解析回调');
@@ -799,7 +894,7 @@ export class ReaderTrace {
   }
   start(id, action, evidenceStepId = id) {
     const previous = this.active;
-    this.active = { id, evidenceStepId, trace: [], nodeIds: new Set(), notes: new Set(), effects: [], business: [], resultHandoffs: [], httpRequests: 0, handoffTruncated: false,
+    this.active = { id, evidenceStepId, trace: [], nodeIds: new Set(), notes: new Set(), effects: [], business: [], resultHandoffs: [], componentEventHandoffs: [], componentEventSequence: 0, httpRequests: 0, handoffTruncated: false,
       consumptionIndex: new Map(), consumptionChecks: 0, consumptionTruncated: false, storageCalls: 0, keyChecks: 0,
       objectEvents: [], objectProcessTruncated: false,
       asyncCalls: [], asyncGuards: new Map(), asyncGuardSequence: 0, asyncBranches: 0, asyncTruncated: false,
@@ -831,6 +926,7 @@ export class ReaderTrace {
   event(event, instance, availability) {
     const conditions = [...new Set([...event.conditions, ...(availability?.checks || []).map(check => check.kind === 'enabled' ? `!(${check.expression})` : check.expression)])];
     this.record(event, conditions, 0);
+    for (const source of event.meta.labelEvidence?.sources || []) this.record(this.ctx.nodeMap.get(source.nodeId), conditions, 0, '配置中的界面文案；运行时语言可能不同', 'label-evidence');
     for (const check of availability?.checks || []) if (check.nodeId !== event.id) this.record(this.ctx.nodeMap.get(check.nodeId), conditions, 0, check.expression, 'event-availability', check.value);
     const input = unknown(`事件参数：${event.label}`);
     const env = new Environment(instance.env);
@@ -862,16 +958,20 @@ export class ReaderTrace {
     const previous = this.active, readSet = this.readSet;
     this.active = null;
     try {
-      const checks = [
-        ...(event.meta.guardSources || [
-          ...(event.conditions || []).filter(c => !c.startsWith('重复项：')).map(expression => ({ kind: 'visible', expression, nodeId: event.id })),
-          ...(event.meta.disabled || []).map(expression => ({ kind: 'enabled', expression, nodeId: event.id }))
+      const sources = [];
+      const collect = (item, owner, boundary) => sources.push(...[
+        ...(item.meta.guardSources || [
+          ...(item.conditions || []).filter(c => !c.startsWith('重复项：')).map(expression => ({ kind: 'visible', expression, nodeId: item.id })),
+          ...(item.meta.disabled || []).map(expression => ({ kind: 'enabled', expression, nodeId: item.id }))
         ]),
-        ...(container ? [{ kind: 'container-open', expression: container.meta.model, nodeId: container.id }] : [])
-      ].map(check => {
+        ...(boundary ? [{ kind: 'container-open', expression: boundary.meta.model, nodeId: boundary.id }] : [])
+      ].map(check => ({ check, owner })));
+      collect(event, instance, container);
+      for (let child = instance; child.parent; child = child.parent) collect(child.component, child.parent, child.parent.descriptor.containers.find(item => item.id === child.component.meta.containerId));
+      const checks = sources.map(({ check, owner }) => {
         const reads = new Set(); this.readSet = reads;
         let value;
-        try { value = this.expression(check.expression, instance.env); } catch { value = unknown('条件求值中断'); }
+        try { value = this.expression(check.expression, owner.env); } catch { value = unknown('条件求值中断'); }
         const known = truth(value);
         return { ...check, value: show(value), reads, status: known === undefined ? 'unknown' : known === (check.kind !== 'enabled') ? 'satisfied' : 'blocked' };
       });
@@ -886,6 +986,7 @@ export class ReaderTrace {
   edit(fields, instance) {
     for (const field of fields) {
       this.record(field, field.conditions, 0);
+      for (const source of field.meta.labelEvidence?.sources || []) this.record(this.ctx.nodeMap.get(source.nodeId), [], 0, '配置中的字段文案', 'label-evidence');
       this.input(field.meta.model, unknown(`用户输入：${field.label}`), instance);
     }
   }
@@ -905,19 +1006,43 @@ export function buildScenarios(ctx, options) {
   const makeStep = (id, label, trigger, result, fallback, after = []) => {
     results.set(id, result);
     const business = describeBusiness(ctx, result);
-    return { id, label, trigger, nodeIds: [...result.nodeIds], conditions: result.trace[0]?.conditions || [], description: [fallback, business.summary].filter(Boolean).join('\n'), business, asyncFlow: result.asyncFlow, trace: result.trace, notes: [...result.notes], effects: result.effects, truncated: result.truncated, after };
+    return { id, label, trigger, nodeIds: [...result.nodeIds], conditions: result.trace[0]?.conditions || [], description: [fallback, business.summary].filter(Boolean).join('\n'), business, asyncFlow: result.asyncFlow, componentEventHandoffs: result.componentEventHandoffs, trace: result.trace, notes: [...result.notes], effects: result.effects, truncated: result.truncated, after };
   };
   for (const descriptor of roots) {
-    const topEvents = descriptor.events.filter(e => !e.meta.containerId && e.meta.event === 'click');
+    const discovery = new ReaderTrace(ctx);
+    if (!discovery.createInstance(descriptor.file.id)) continue;
+    const topEvents = discovery.instances.flatMap(instance => {
+      const path = [];
+      for (let child = instance; child.parent; child = child.parent) {
+        if (child.component.meta.containerId) return [];
+        path.unshift(child.component.id);
+      }
+      return instance.descriptor.events.filter(e => !e.meta.containerId && ['click', 'submit'].includes(e.meta.event)).map(entry => ({ entry, instanceId: instance.id, path }));
+    });
     if (topEvents.length > 30) ctx.diagnostic('ENTRY_BUDGET', `页面有 ${topEvents.length} 个点击入口，本预览展开前 30 个，其余保留模板事实。`, descriptor.file.id);
-    for (const entry of topEvents.slice(0, 30)) {
+    for (const { entry, instanceId, path: componentPath } of topEvents.slice(0, 30)) {
       const runtime = new ReaderTrace(ctx), root = runtime.createInstance(descriptor.file.id);
       if (!root) continue;
-      const id = `scenario:${entry.id}`, steps = [];
+      const owner = runtime.instances.find(instance => instance.id === instanceId);
+      const id = 'scenario:' + entry.id + (componentPath.length ? ':use:' + hash(JSON.stringify([descriptor.file.id, componentPath])).slice(0, 16) : ''), steps = [];
       const init = runtime.start(`${id}:init`, () => runtime.mounted());
       steps.push(makeStep(init.id, '进入页面，加载并显示数据', '组件挂载', init, '列表及表单选项按各组件挂载逻辑加载；并行请求不强排先后。'));
-      const opened = runtime.start(`${id}:entry`, () => runtime.event(entry, root));
-      steps.push(makeStep(opened.id, entry.label, '用户点击', opened, `点击「${entry.label}」，展开当前事件实际绑定的处理逻辑。`, [init.id]));
+      const inputFields = owner.descriptor.fields.filter(field => !field.meta.containerId && runtime.visible(field, owner) && !('readonly' in field.meta.attrs));
+      let inputStep;
+      if (inputFields.length) {
+        const input = runtime.start(id + ':input', () => runtime.edit(inputFields, owner));
+        inputStep = makeStep(input.id, '填写输入：' + inputFields.map(f => f.label).join('、'), '用户输入', input, '输入值来自用户，保持未知；其他选择事件不会自动触发。', [init.id]);
+        steps.push(inputStep);
+      }
+      const availability = runtime.availability(entry, owner);
+      if (availability.status === 'blocked') continue;
+      const opened = runtime.start(`${id}:entry`, () => {
+        for (const componentId of componentPath) runtime.record(ctx.nodeMap.get(componentId), [], 0, '此页面中的组件使用位置', 'component-entry');
+        runtime.event(entry, owner, availability);
+      });
+      const actionStep = makeStep(opened.id, entry.label, entry.meta.event === 'submit' ? '用户提交' : '用户点击', opened, `触发「${entry.label}」，展开当前使用位置实际绑定的处理逻辑。`, [inputStep?.id || init.id]);
+      actionStep.availability = describeAvailability(entry.id, availability, availability);
+      steps.push(actionStep);
       const containers = runtime.openContainers();
       const continuityCoverage = { complete: false, budget: { ...CONTINUITY_BUDGET }, checked: 0, truncated: false };
       for (const { instance, container } of containers) {
@@ -941,7 +1066,9 @@ export function buildScenarios(ctx, options) {
           // Each alternative starts from the same entry state: save/edit callbacks must not leak across cases.
           const branch = new ReaderTrace(ctx), branchRoot = branch.createInstance(descriptor.file.id);
           branch.start('preparation:init', () => branch.mounted(), init.id);
-          branch.start('preparation:entry', () => branch.event(entry, branchRoot), opened.id);
+          const branchOwner = branch.instances.find(item => item.id === instanceId);
+          if (inputStep) branch.start('preparation:input', () => branch.edit(inputFields, branchOwner), inputStep.id);
+          branch.start('preparation:entry', () => branch.event(entry, branchOwner, branch.availability(entry, branchOwner)), opened.id);
           const branchInstance = branch.instances.find(i => i.id === instance.id);
           if (!branchInstance) continue;
           branch.start('preparation:fields', () => branch.edit(editable, branchInstance));
@@ -961,7 +1088,9 @@ export function buildScenarios(ctx, options) {
           const { choices, target } = sequence;
           const branch = new ReaderTrace(ctx), branchRoot = branch.createInstance(descriptor.file.id);
           branch.start('preparation:init', () => branch.mounted(), init.id);
-          branch.start('preparation:entry', () => branch.event(entry, branchRoot), opened.id);
+          const branchOwner = branch.instances.find(item => item.id === instanceId);
+          if (inputStep) branch.start('preparation:input', () => branch.edit(inputFields, branchOwner), inputStep.id);
+          branch.start('preparation:entry', () => branch.event(entry, branchOwner, branch.availability(entry, branchOwner)), opened.id);
           const branchInstance = branch.instances.find(item => item.id === instance.id);
           if (!branchInstance) continue;
           branch.start('preparation:fields', () => branch.edit(editable, branchInstance));
@@ -1017,8 +1146,8 @@ export function buildScenarios(ctx, options) {
           retain(step);
         }
       }
-      steps[1].notes.push(`操作衔接最多包含 ${CONTINUITY_BUDGET.priorEvents} 次选择；每个入口最多检查 ${CONTINUITY_BUDGET.sequences} 组。本入口已检查 ${continuityCoverage.checked} 组${continuityCoverage.truncated ? '，其余组合未展开' : ''}。`);
-      scenarios.push({ id, title: `${entry.label} · ${descriptor.file.path.split('/').slice(-3, -1).join('/')}`, projectId: descriptor.file.projectId, fileId: descriptor.file.id, entryIds: [entry.id], steps, relatedIds: [], kind: 'interaction', continuityCoverage });
+      actionStep.notes.push(`操作衔接最多包含 ${CONTINUITY_BUDGET.priorEvents} 次选择；每个入口最多检查 ${CONTINUITY_BUDGET.sequences} 组。本入口已检查 ${continuityCoverage.checked} 组${continuityCoverage.truncated ? '，其余组合未展开' : ''}。`);
+      scenarios.push({ id, title: entry.label, projectId: descriptor.file.projectId, fileId: descriptor.file.id, entryFileId: entry.fileId, pageFileId: descriptor.file.id, componentPath, entryIds: [entry.id], primaryStepId: actionStep.id, steps, relatedIds: [], kind: 'interaction', continuityCoverage });
     }
   }
   // Independent API and scheduler entries retain their own trigger identity.

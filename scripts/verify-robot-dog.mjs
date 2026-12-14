@@ -210,7 +210,7 @@ check('任务详情回传字段只归入已有更新内容，未知筛选保留�
   assert.ok(refresh.length && refresh.every(item => item.consumption.uses.length === 0), '分页参数不作为对象身份字段');
 });
 check('显式对象键来自准确模型声明；缺失声明与不完整传递不提升为实例身份', () => {
-  assert.equal(report.comparisonScope.analyzerVersion, 'preview-static/11');
+  assert.equal(report.comparisonScope.analyzerVersion, 'preview-static/14');
   const models = report.nodes.filter(node => node.kind === 'storage-model');
   const dict = models.find(node => node.meta.resource === 'dict');
   assert.ok(dict.meta.keyConstraints.keys.some(key => key.kind === 'unique' && key.fields.length === 1 && key.fields[0].attribute === 'code'));

@@ -13,7 +13,7 @@ export type SourceFile = { id: string; projectId: string; path: string; hash: st
 export type Invocation = { frameId?: string; framePath?: string[]; scopeNodeId?: string };
 export type TraceItem = Invocation & { nodeId: string; depth: number; conditions: string[]; binding?: string; role?: string; value?: string };
 export type BusinessOutcome = 'success' | 'rejected' | 'waiting' | 'exception' | 'returned' | 'unknown';
-export type BusinessItem = Invocation & { id?: string; kind: string; label: string; detail?: string; nodeIds: string[]; conditions: string[]; values?: { field: string; value: string }[]; resolution?: 'static' | 'candidate'; order: number; branch: 'conditional' | 'exception'; status?: number; outcome?: BusinessOutcome; outcomeDetail?: string };
+export type BusinessItem = Invocation & { id?: string; kind: string; label: string; detail?: string; nodeIds: string[]; eventHandoff?: { sourceNodeId: string; listenerNodeId: string }; componentEventId?: string; conditions: string[]; values?: { field: string; value: string }[]; resolution?: 'static' | 'candidate'; order: number; branch: 'conditional' | 'exception'; status?: number; outcome?: BusinessOutcome; outcomeDetail?: string };
 export type BusinessPath = { id: string; outcome: BusinessOutcome; label: string; conditions: string[]; terminalItemId: string; itemIds: string[]; nodeIds: string[]; scopeNodeId?: string; resolution?: 'static' | 'candidate'; detail?: string; truncated: boolean };
 export type Effect = { nodeId: string; resource: string; projectId: string; operation: string; write: boolean; fields: { field: string; value: unknown }[]; conditions: string[] };
 export type FieldHistory = { stepId: string; nodeIds: string[]; before: string; value: string; conditional: boolean; readsPrevious: boolean };
@@ -23,6 +23,7 @@ export type EventAvailability = { initial: AvailabilityStatus; status: Availabil
   checks: { kind: 'visible' | 'enabled' | 'container-open'; expression: string; nodeId: string; value: string; status: AvailabilityCheckStatus;
     history: { stepId: string; nodeIds: string[]; before: string; value: string; beforeStatus: AvailabilityCheckStatus; status: AvailabilityCheckStatus; conditional: boolean }[] }[] };
 export type ResultHandoffCoverage = { complete: false; truncated: boolean; budget: { origins: number; depth: number; values: number; fields: number; transfers: number } };
+export type ComponentEventHandoff = { id: string; event: string; sourceNodeId?: string; listenerNodeId: string; useNodeId: string; sourceComponentFileId: string; listenerComponentFileId: string; conditions: string[]; payload: { field: string; value: string }[]; targetNodeIds: string[]; truncated: boolean };
 export type ResultHandoffEndpoint = { scenarioId: string; stepId: string; requestNodeId: string; requestNumber: number; routeId?: string; routeScenarioId?: string; routeStepId?: string; conditions: string[] };
 /** A captured storage occurrence. Explicit model declarations do not prove live database identity. */
 export type ResultObjectSource = { id: string; stepId: string; nodeId: string; projectId: string; resource: string; operation: string; path: string[];
@@ -57,13 +58,16 @@ export type ObjectProcess = { id: string; scenarioId: string; stepId: string; so
     keyStatus?: ObjectKeyStatus; keyDetail?: string; selectors?: { path: string[]; value: string; known: boolean }[]; truncated?: boolean })[] };
 /** Bounded Promise settlements; HTTP connections remain candidates. */
 export type AsyncFlow = { calls: (Invocation & { id: string; requestNodeId: string; requestNumber: number; client: 'axios' | 'unverified'; policy: 'axios-default' | 'unknown'; conditions: string[];
+  clientProcessing?: { status: 'modeled' | 'unknown'; reasons: string[]; registrations: { registrationOrder: number; nodeId?: string; fulfilledNodeId?: string; rejectedNodeId?: string }[]; budget: { interceptors: number } };
   results: { id: string; responseNodeId?: string; responseFrameId?: string; status?: number; settlement: 'fulfilled' | 'rejected'; conditions: string[];
+    clientResults?: { settlement: 'fulfilled' | 'rejected'; value: string; conditions: string[] }[];
     observers: { mode: 'await' | 'then' | 'catch' | 'finally'; nodeId?: string }[];
     continuations: { nodeId: string; order: number; frameId?: string; stage: string; conditions: string[] }[] }[] })[];
   coverage: { complete: false; truncated: boolean; checks: number; branches: number;
     budget: { variants: number; branches: number; calls: number; evidence: number; checks: number } } };
 export type Step = { id: string; label: string; description: string; trigger: string; nodeIds: string[]; conditions: string[]; trace: TraceItem[]; effects: Effect[]; notes: string[]; after: string[]; truncated: boolean;
   eventId?: string; availability?: EventAvailability;
+  componentEventHandoffs?: ComponentEventHandoff[];
   resultHandoffCoverage?: ResultHandoffCoverage;
   objectProcessCoverage?: ObjectProcessCoverage;
   asyncFlow?: AsyncFlow;
@@ -81,7 +85,7 @@ export type SceneBusinessProcess = { complete: false; truncated: boolean; action
   coverage: { complete: false; truncated: boolean; unavailable: string[]; checks: number;
     budget: { paths: number; objectRefs: number; destinations: number; checks: number } };
 }[] };
-export type Scenario = { id: string; title: string; projectId: string; fileId: string; entryIds: string[]; steps: Step[]; relatedIds: string[]; kind: 'interaction' | 'route' | 'trigger' | 'event-listener';
+export type Scenario = { id: string; title: string; projectId: string; fileId: string; entryFileId?: string; pageFileId?: string; componentPath?: string[]; primaryStepId?: string; entryIds: string[]; steps: Step[]; relatedIds: string[]; kind: 'interaction' | 'route' | 'trigger' | 'event-listener';
   businessProcess?: SceneBusinessProcess;
   continuityCoverage?: { complete: false; budget: { priorEvents: number; sequences: number }; checked: number; truncated: boolean } };
 export type Integration = { from: string; to: string; fromStepId?: string; toStepId?: string; kind: 'request' | 'registers' | 'state-condition'; label: string; nodeIds: string[]; conditions?: string[]; caveat?: string };

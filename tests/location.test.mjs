@@ -40,6 +40,14 @@ test('step locations preserve the selected scene even when facts are shared; ind
   assert.equal(selection.scenario, ''); assert.equal(selection.step, ''); assert.equal(selection.node, 'shared'); assert.equal(selection.line, 2);
 });
 
+test('scenario links open the primary user operation when initialization is recorded first', () => {
+  const original = report();
+  original.scenarios[0].primaryStepId = 'create:save';
+  original.scenarios[0].steps.push({ id: 'create:save', nodeIds: ['shared'] });
+  const { selection } = resolveReaderLocation(original, parse({ snapshotId: 'old', view: 'scenarios', scenarioId: 'create' }));
+  assert.equal(selection.step, 'create:save');
+});
+
 test('ambiguous or malformed link parameters cannot silently fall back to a current/default target', () => {
   const invalid = [
     '?snapshotId=old&snapshotId=new', '?snapshotId=old&file=a&file=b', '?snapshotId=', '?snapshotId=old&view=impact', '?file=a',

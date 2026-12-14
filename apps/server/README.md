@@ -2,7 +2,7 @@
 
 Node HTTP 服务仅监听回环地址，为 Web 阅读器提供固定静态文件和五个 API：报告、快照目录、状态、重新分析、源码新鲜度检查。无任意路径读文件 API，拒绝其他 Host/Origin，POST 仅接受小型 JSON 请求且不能通过请求更换工程路径。
 
-静态资源还包含固定地址 `/impact.mjs`、`/snapshot-diff.mjs`、`/source-diff.mjs`、`/impact-export.mjs`（对应 `packages/query/`）与 `/comparison.js`、`/freshness.js`、`/location.js`、`/outcomes.js`、`/continuity.js`。结果分支和多次操作衔接直接读取报告中的分析产物；影响查询、文件/逐行对照、变化行影响查询、变更影响汇总及报告导出在浏览器中对已加载的捕获报告执行，复用原快照接口；导出经本地 Blob 下载，无服务端写文件或外部上传接口。
+静态资源还包含固定地址 `/impact.mjs`、`/snapshot-diff.mjs`、`/source-diff.mjs`、`/impact-export.mjs`（对应 `packages/query/`）与 `/comparison.js`、`/freshness.js`、`/location.js`、`/outcomes.js`、`/continuity.js`、`/async-flow.js`、`/component-events.js`。结果分支、异步调用方和组件事件交接直接读取报告中的分析产物；影响查询、文件/逐行对照、变化行影响查询、变更影响汇总及报告导出在浏览器中对已加载的捕获报告执行，复用原快照接口；导出经本地 Blob 下载，无服务端写文件或外部上传接口。
 
 `GET /api/snapshots` 返回当前发布 ID 和同工程根/身份、schema、来源范围内的快照摘要。`GET /api/report?snapshotId=<ID>` 只读取当前报告或目录中登记的历史快照；缺失返回 404，目录/报告损坏返回 500，不退回当前报告。标识经目录匹配后由哈希定位文件，不能以路径参数读文件。CLI 注入持久化存储；独立嵌入调用未传入存储时仅保留本进程历史。
 
@@ -18,8 +18,12 @@ Node HTTP 服务仅监听回环地址，为 Web 阅读器提供固定静态文�
 
 静态模块 `/processes.js` 展示同一有界操作历史中的对象变化、条件和断点，直接读取报告可选的 `objectProcesses`；沿用原报告接口和步骤源码定位。
 
+静态模块 `/business-catalogue.js` 为主要视图提供用户操作/技术入口分类、筛选重选、默认主步骤和输入/规则/结果摘要；沿用报告 API，不增加业务执行接口。
+
 静态模块 `/scene-process.js` 展示可选的 `Scenario.businessProcess`：场景操作、结果关联对象依据与后续入口，支持保留上下文的下钻/返回；沿用原报告 API，不增加业务执行接口。
 
 静态模块 `/async-flow.js` 展示当前步骤的请求结果与调用方处理，并供具体响应分支按发生位置筛选。只读取报告可选的 `Step.asyncFlow`，没有新增 API 或目标工程执行。
+
+静态模块 `/component-events.js` 展示当前步骤按单次发射编号的子组件事件交接、payload、父级监听、条件及后续源码事实。只读取报告可选的 `Step.componentEventHandoffs`，没有新增 API 或目标工程执行。
 
 由 CLI 启动：仓库根目录 `pnpm start`。代码变更后重启本地服务并刷新浏览器；静态资源在服务启动时加载。

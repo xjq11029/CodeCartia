@@ -58,7 +58,8 @@ export function resolveReaderLocation(report, input) {
   let node;
   if (location.scenarioId) {
     const scene = exact(report.scenarios, location.scenarioId, '场景');
-    const step = location.stepId ? exact(scene.steps, location.stepId, '场景步骤') : scene.steps[0];
+    const step = location.stepId ? exact(scene.steps, location.stepId, '场景步骤')
+      : scene.steps.find(item => item.id === scene.primaryStepId) || scene.steps.find(item => item.id.endsWith(':entry')) || scene.steps[0];
     selection.scenario = scene.id; selection.step = step?.id || ''; selection.file = scene.fileId;
     // Choose a default only when the link names the step, not a specific fact.
     const first = (step?.nodeIds || scene.entryIds || []).find(id => report.nodes.some(item => item.id === id));

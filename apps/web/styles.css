@@ -45,3 +45,29 @@
 .handoff-table code { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 640px) { .handoff-endpoints { grid-template-columns: 1fr; } }
 .async-evidence { margin: 10px 0; padding: 10px; border-left: 3px solid var(--border, #cbd5e1); overflow-wrap: anywhere; }
+.component-event-handoffs { margin: 12px 0; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: #f8fbf9; min-width: 0; }
+.component-event-handoffs > h3 { margin: 0 0 8px; font-size: 14px; }
+.component-event-handoff { margin-top: 12px; padding: 12px; border-top: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
+.component-event-targets { display: grid; gap: 6px; margin-top: 10px; min-width: 0; }
+.component-event-targets > strong { font-size: 12px; }
+.operation-outline { margin: 20px 0; min-width: 0; scroll-margin-top: 18px; }
+.view-navigation { display: flex; align-items: center; gap: 22px; min-width: 0; }
+.tool-menu { position: relative; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.tool-menu > summary { list-style: none; cursor: pointer; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.tool-menu > summary::-webkit-details-marker { display: none; }
+.tool-menu[open] > summary, .tool-menu > summary:hover { color: var(--green); border-color: #9fc9bb; background: #f8fcfa; }
+.tool-menu-items { position: absolute; z-index: 8; top: calc(100% + 6px); left: 0; min-width: 150px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; background: #fff; box-shadow: 0 8px 24px #163b2518; }
+.tool-option { display: block; width: 100%; padding: 9px 10px; border-radius: 4px; color: var(--ink); font-size: 11px; text-align: left; }
+.tool-option:hover, .tool-option.active { color: var(--green); background: var(--pale); }
+.operation-gates { margin: 16px 0; padding: 12px 14px; border-left: 3px solid #73a98d; background: #f2f8f4; font-size: 12px; overflow-wrap: anywhere; }
+.operation-gates h3 { margin: 0 0 6px; font-size: 13px; }
+.operation-gates > p { margin: 0; }
+.operation-gates .outline-item { margin-top: 8px; }
+.outline-group { margin: 20px 0; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: #f8fbf9; min-width: 0; }
+.outline-group > h3 { margin: 0 0 12px; font-size: 14px; }
+.outline-item { border-top: 1px solid var(--line); padding: 12px 0; overflow-wrap: anywhere; font-size: 12px; }
+.outline-item:first-of-type { border-top: 0; }
+.outline-item details { font-size: 12px; line-height: 1.8; }
+.outline-item summary { cursor: pointer; color: var(--green); }
+.outline-item .button { margin-top: 8px; }
+.card-description { margin: 12px 0; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }

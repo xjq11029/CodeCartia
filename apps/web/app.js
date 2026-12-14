@@ -7,9 +7,12 @@ import { resultHandoffsView } from '/handoffs.js';
 import { objectProcessesView } from '/processes.js';
 import { sceneProcessOverview, sceneProcessDestinations, outcomeProcessEvidence } from '/scene-process.js';
 import { asyncFlowView } from '/async-flow.js';
+import { componentEventHandoffsView } from '/component-events.js';
+import { isUserOperation, scenarioMatchesFilter, defaultStep, catalogueSelection, operationOutlineView } from '/business-catalogue.js';
 import { parseReaderLocation, serializeReaderLocation, resolveReaderLocation, createLocationLoader } from '/location.js';
 
-const VIEWS = [['overview', '业务总览'], ['scenarios', '业务场景'], ['technical', '技术总览'], ['code', '场景代码'], ['impact', '影响查询'], ['comparison', '快照对照'], ['freshness', '源码检查']];
+const VIEWS = [['overview', '业务总览'], ['scenarios', '业务场景'], ['technical', '技术总览'], ['code', '场景代码']];
+const TOOL_VIEWS = [['impact', '影响查询'], ['comparison', '快照对照'], ['freshness', '源码检查']];
 const KIND = { 'ui-event': '界面事件', lifecycle: '生命周期', 'http-request': 'HTTP 请求', route: '服务端路由', function: '函数', component: '组件', 'form-field': '表单字段', storage: '数据操作', import: '模块导入', condition: '条件', page: '页面', call: '调用', calls: '调用', renders: '渲染', 'http-match': 'HTTP 匹配候选', 'handles': '处理', 'contains': '包含', 'emits': '事件派发', 'event-handler': '事件处理', assignment: '字段赋值', return: '返回结果', response: 'HTTP 响应', 'render-binding': '界面显示', 'context-call': '当前上下文调用', 'ui-container': '弹窗', trigger: '定时入口', 'event-listener': '消息入口', registers: '注册', triggers: '异步触发', message: '发送消息', error: '异常', 'storage-model': '数据模型' };
 const state = { report: null, error: '', loading: true, view: 'overview', project: '', query: '', entryKind: 'interaction', sourceQuery: '', scenario: '', step: '', node: '', file: '', line: 1, endLine: 1, module: '', edgeKind: 'integration', technicalQuery: '', limits: {}, pendingSnapshot: '', analyzing: false, analysisMessage: '', sourceWindow: null, impact: null, impactFile: '', impactProject: '', impactError: '' };
 let index = null;
@@ -52,7 +55,7 @@ const mainSteps = scenario => scenario.steps.filter(step => !step.alternativeOf)
 const stepLabel = (step, scenario) => step ? operationLabel(step, scenario) : '';
 const inProject = item => !state.project || item.projectId === state.project;
 const textMatches = value => !state.query || String(value).toLocaleLowerCase().includes(state.query.toLocaleLowerCase());
-const scenarioMatches = scenario => inProject(scenario) && (!state.entryKind || scenario.kind === state.entryKind || (state.entryKind === 'async' && ['trigger', 'event-listener'].includes(scenario.kind))) && textMatches(`${scenario.title} ${fileName(scenario.fileId)} ${scenario.steps.map(step => `${step.label} ${step.description}`).join(' ')}`);
+const scenarioMatches = scenario => scenarioMatchesFilter(scenario, state, fileName);
 const limit = (key, fallback = 30) => state.limits[key] || fallback;
 function more(key, total, fallback = 30, noun = '项') {
   const count = limit(key, fallback);
@@ -82,7 +85,8 @@ function selectNode(nodeId, shouldRender = true) {
 }
 function selectStep(scenarioId, stepId, view = state.view) {
   const scenario = index.scenarios.get(scenarioId); if (!scenario) return;
-  state.scenario = scenario.id; state.step = stepId || scenario.steps[0]?.id || ''; state.view = view;
+  if (!scenarioMatches(scenario)) { state.project = ''; state.entryKind = ''; state.query = ''; }
+  state.scenario = scenario.id; state.step = stepId || defaultStep(scenario)?.id || ''; state.view = view;
   const step = scenario.steps.find(item => item.id === state.step);
   const firstId = step?.nodeIds.find(id => index.nodes.has(id)) || scenario.entryIds.find(id => index.nodes.has(id));
   state.node = ''; state.file = scenario.fileId; state.line = 1; state.endLine = 1; state.sourceWindow = null;
@@ -90,7 +94,7 @@ function selectStep(scenarioId, stepId, view = state.view) {
   render(); revealSelection();
 }
 function revealSelection() {
-  const selected = document.querySelector(state.view === 'scenarios' ? '.step.selected' : state.view === 'code' ? '.trace-item.selected' : '#main-content');
+  const selected = document.querySelector(state.view === 'scenarios' ? '.operation-outline' : state.view === 'code' ? '.trace-item.selected' : '#main-content');
   selected?.scrollIntoView({ block: 'start' });
 }
 function selectSource(fileId, line, endLine = line) {
@@ -98,14 +102,14 @@ function selectSource(fileId, line, endLine = line) {
 }
 function ensureSelection() {
   const scenario = currentScenario();
-  if (!scenario || !inProject(scenario)) {
-    const first = state.report.scenarios.find(inProject);
-    state.scenario = first?.id || ''; state.step = first?.steps[0]?.id || '';
+  if (!scenario || !scenarioMatches(scenario)) {
+    const { scene: first, step } = catalogueSelection(state.report.scenarios, state, fileName);
+    state.scenario = first?.id || ''; state.step = step?.id || '';
     state.node = ''; state.file = first?.fileId || state.report.files.find(inProject)?.id || ''; state.line = 1; state.endLine = 1;
-    const nodeId = first?.steps[0]?.nodeIds.find(id => index.nodes.has(id)) || first?.entryIds.find(id => index.nodes.has(id));
+    const nodeId = step?.nodeIds.find(id => index.nodes.has(id)) || first?.entryIds.find(id => index.nodes.has(id));
     if (nodeId) selectNode(nodeId, false);
   } else {
-    const step = scenario.steps.find(item => item.id === state.step) || scenario.steps[0];
+    const step = scenario.steps.find(item => item.id === state.step) || defaultStep(scenario);
     state.step = step?.id || '';
     const selected = index.nodes.get(state.node);
     const nextNodeId = selected && inProject(selected) ? selected.id : step?.nodeIds.find(id => index.nodes.has(id));
@@ -206,20 +210,25 @@ function download() {
 function sidebar() {
   const projects = el('select', { class: 'project-select', id: 'project-filter', 'aria-label': '工程筛选', onchange: event => { state.project = event.target.value; state.module = ''; state.limits = {}; ensureSelection(); render(); } }, el('option', { value: '' }, '所有已登记工程'), state.report.projects.map(project => el('option', { value: project.id }, project.name)));
   projects.value = state.project;
-  const kinds = el('select', { class: 'project-select', 'aria-label': '入口类型', onchange: event => { state.entryKind = event.target.value; state.limits = {}; render(); } }, [['interaction', '页面操作'], ['route', '后端接口'], ['async', '调度与消息'], ['', '全部入口']].map(([value, label]) => el('option', { value }, label))); kinds.value = state.entryKind;
+  const kinds = el('select', { class: 'project-select', 'aria-label': '入口类型', onchange: event => { state.entryKind = event.target.value; state.limits = {}; ensureSelection(); render(); } }, [['interaction', '用户操作'], ['route', '接口入口'], ['async', '调度与事件入口'], ['', '全部操作与入口']].map(([value, label]) => el('option', { value }, label))); kinds.value = state.entryKind;
   const scenarios = state.report.scenarios.filter(scenarioMatches);
   const pages = state.report.files.filter(file => inProject(file) && textMatches(file.path) && (/\.(vue|jsx|tsx|html)$/i.test(file.path) || (index.fileNodes.get(file.id) || []).some(node => ['page', 'component', 'route'].includes(node.kind))));
   return el('aside', { class: 'sidebar', 'aria-label': '工程和场景导航' }, el('div', { class: 'brand' }, el('div', { class: 'brand-icon', 'aria-hidden': 'true' }, '⌘'), el('div', {}, el('div', { class: 'brand-name' }, '源图'), el('div', { class: 'brand-sub' }, 'CODECARTIA'))),
     el('div', { class: 'sidebar-body' }, el('label', { class: 'field-label', for: 'project-filter' }, '工作空间 / WORKSPACE'), projects, kinds,
-      el('input', { class: 'search', id: 'navigation-search', type: 'search', value: state.query, placeholder: '搜索页面、场景或步骤…', 'aria-label': '搜索页面场景和步骤', oninput: event => { state.query = event.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(render, 180); } }),
-      el('div', { class: 'side-heading' }, '业务场景', el('span', {}, scenarios.length)),
+      el('input', { class: 'search', id: 'navigation-search', type: 'search', value: state.query, placeholder: '搜索业务操作、页面或接口…', 'aria-label': '搜索页面场景和步骤', oninput: event => { state.query = event.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(() => { ensureSelection(); render(); }, 180); } }),
+      el('div', { class: 'side-heading' }, state.entryKind === 'interaction' ? '用户操作' : '操作与实现入口', el('span', {}, scenarios.length)),
       el('div', { class: 'side-list' }, scenarios.slice(0, limit('sidebar', 35)).map(scenario => button([el('span', { class: 'item-icon' }, '◇'), el('span', { class: 'item-title' }, scenario.title)], () => selectStep(scenario.id, '', 'scenarios'), `side-item ${state.scenario === scenario.id ? 'active' : ''}`, { title: `${projectName(scenario.projectId)} · ${fileName(scenario.fileId)}` })), !scenarios.length && el('div', { class: 'side-empty' }, '没有匹配场景。可调整筛选，或查看技术事实。'), scenarios.length > limit('sidebar', 35) && more('sidebar', scenarios.length, 35, '个场景')),
       el('div', { class: 'side-heading' }, '页面与入口文件', el('span', {}, pages.length)),
       el('div', { class: 'side-list' }, pages.slice(0, limit('pages', 20)).map(file => button([el('span', { class: 'item-icon' }, '▱'), el('span', { class: 'item-title' }, file.path)], () => { state.view = 'technical'; selectSource(file.id, 1); }, `side-item ${state.file === file.id && state.view === 'technical' ? 'active' : ''}`, { title: `${projectName(file.projectId)} / ${file.path}` })), !pages.length && el('div', { class: 'side-empty' }, '暂无匹配的页面或入口文件。'), pages.length > limit('pages', 20) && more('pages', pages.length, 20, '个文件'))),
     el('div', { class: 'sidebar-footer' }, el('div', {}, el('span', { class: 'live-dot' }), '本地工作空间 · 静态事实'), el('div', { class: 'snapshot', title: state.report.snapshotId }, `快照 ${short(state.report.snapshotId, 25)}`), el('div', {}, new Date(state.report.createdAt).toLocaleString('zh-CN'))));
 }
 function toolbar() {
-  return el('header', { class: 'topbar' }, el('nav', { class: 'tabs', 'aria-label': '阅读视图' }, VIEWS.map(([id, name]) => button(name, () => { state.view = id; if (id === 'comparison') comparison.open(state.report); render(); }, `tab ${state.view === id ? 'active' : ''}`, { 'aria-current': state.view === id ? 'page' : null }))),
+  const switchView = id => { document.querySelector('.tool-menu')?.removeAttribute('open'); state.view = id; if (id === 'comparison') comparison.open(state.report); render(); };
+  const activeTool = TOOL_VIEWS.find(([id]) => id === state.view);
+  return el('header', { class: 'topbar' }, el('div', { class: 'view-navigation' },
+    el('nav', { class: 'tabs', 'aria-label': '主要视图' }, VIEWS.map(([id, name]) => button(name, () => switchView(id), state.view === id ? 'tab active' : 'tab', { 'aria-current': state.view === id ? 'page' : null }))),
+    el('details', { class: 'tool-menu', 'data-disclosure': 'engineering-tools' }, el('summary', { 'aria-label': '工程工具' }, activeTool ? '工程工具 · ' + activeTool[1] : '工程工具'),
+      el('div', { class: 'tool-menu-items' }, TOOL_VIEWS.map(([id, name]) => button(name, () => switchView(id), state.view === id ? 'tool-option active' : 'tool-option', { 'aria-current': state.view === id ? 'page' : null }))))),
     el('div', { class: 'toolbar' }, badge('开发预览', 'warning'), button('复制快照链接', () => copyLocation({ view: 'overview' })), button([el('span', { 'aria-hidden': 'true' }, '↓'), el('span', { class: 'export-label' }, '导出 JSON')], download, 'button', { title: '导出当前快照及捕获源码' }), button(state.analyzing ? '分析中…' : '↻ 重新分析', analyze, 'button primary', { disabled: state.analyzing })));
 }
 function render() {
@@ -261,20 +270,31 @@ function render() {
   if (viewChanged && ['scenarios', 'code'].includes(state.view)) revealSelection();
 }
 function scenarioCard(scenario) {
-  return button([el('div', { class: 'card-top' }, el('div', { class: 'card-mark' }, '◇'), el('div', {}, el('div', { class: 'card-title' }, scenario.title), el('div', { class: 'card-meta' }, `${projectName(scenario.projectId)} · ${fileName(scenario.fileId)}`))),
+  const origin = scenario.pageFileId ? `页面 ${fileName(scenario.pageFileId)} · 操作 ${fileName(scenario.entryFileId || scenario.fileId)}` : fileName(scenario.fileId);
+  const primary = defaultStep(scenario);
+  const requests = primary?.nodeIds.map(id => index.nodes.get(id)).filter(node => node?.kind === 'http-request') || [];
+  return button([el('div', { class: 'card-top' }, el('div', { class: 'card-mark' }, '◇'), el('div', { class: 'card-title' }, scenario.title)),
+    el('div', { class: 'card-meta' }, `${projectName(scenario.projectId)} · ${origin}`),
+    el('p', { class: 'card-description' }, primary?.business?.summary || '结果尚未解析，可查看实际源码。'),
+    requests.length > 0 && el('div', { class: 'flow-mini' }, requests.slice(0, 3).map(node => `${node.meta.method} ${node.meta.path}`)),
     el('div', { class: 'flow-mini' }, mainSteps(scenario).slice(0, 3).flatMap((step, i) => [i > 0 && el('span', { class: 'arrow' }, '·'), el('span', { title: step.label }, step.label)]), mainSteps(scenario).length > 3 && el('span', {}, `+${mainSteps(scenario).length - 3}`)),
     el('div', { class: 'card-bottom' }, badge(`${mainSteps(scenario).length} 个操作步骤`), scenario.steps.some(step => step.alternativeOf) && badge(`${scenario.steps.filter(step => step.alternativeOf).length} 种操作衔接`, 'green'), el('span', { class: 'muted', style: 'margin-left:auto;font-size:11px' }, '阅读场景 ↗'))], () => selectStep(scenario.id, '', 'scenarios'), `scenario-card ${state.scenario === scenario.id ? 'selected' : ''}`);
 }
 function businessOverview() {
   const scenarios = state.report.scenarios.filter(scenarioMatches);
+  const operations = scenarios.filter(isUserOperation);
+  const technical = state.report.scenarios.filter(scene => !isUserOperation(scene) && inProject(scene) && (state.entryKind === 'interaction'
+    ? textMatches(`${scene.title} ${fileName(scene.fileId)} ${scene.steps.map(step => step.label).join(' ')}`)
+    : scenarioMatches(scene)));
   const groups = new Map();
-  for (const scene of scenarios) { if (!groups.has(scene.fileId)) groups.set(scene.fileId, []); groups.get(scene.fileId).push(scene); }
-  return el('div', {}, title('从业务操作，读到结果', '先选一个操作，阅读输入、规则、字段变化与后续处理，再进入同一步骤的代码实现。'),
-    el('div', { class: 'statistics' }, [[scenarios.filter(scene => scene.kind === 'interaction').length, '页面操作场景'], [scenarios.filter(scene => scene.kind !== 'interaction').length, '接口与后台入口'], [groups.size, '当前筛选下的入口文件']].map(([count, label]) => el('div', { class: 'stat' }, el('strong', {}, count.toLocaleString()), el('span', {}, label)))),
-    section('按页面与入口阅读', '来源分组；尚未推断完整业务能力边界'),
-    scenarios.length ? el('div', {}, [...groups].slice(0, limit('overview-groups', 8)).map(([fileId, members]) => el('section', { class: 'business-group' }, el('h3', {}, `${projectName(members[0].projectId)} / ${fileName(fileId)}`), el('div', { class: 'cards overview-cards' }, members.slice(0, limit(`overview-${fileId}`, 4)).map(scenarioCard)), more(`overview-${fileId}`, members.length, 4, '个操作/入口'))), more('overview-groups', groups.size, 8, '组来源')) : empty('当前筛选下没有场景', '可以调整工程或入口类型，或进入技术总览查看已经提取的代码事实。'),
-    section('业务对象与结果', '按实际数据读写归组；对象名称取自源码'), businessObjects(scenarios),
-    resultHandoffs(scenarios), section('后续衔接', '从具体操作下钻，核对请求、独立触发与状态前提'), integrationView(scenarios));
+  for (const scene of operations) { if (!groups.has(scene.fileId)) groups.set(scene.fileId, []); groups.get(scene.fileId).push(scene); }
+  return el('div', {}, title('这个工程提供哪些业务操作', '选择源码中已识别的操作，阅读输入、规则、处理与结果，再定位对应实现。业务能力的完整归组仍待补齐。'),
+    el('div', { class: 'statistics' }, [[operations.length, '当前筛选下的用户操作'], [groups.size, '关联页面'], [technical.length, '可另行核对的技术入口']].map(([count, label]) => el('div', { class: 'stat' }, el('strong', {}, count.toLocaleString()), el('span', {}, label)))),
+    section('用户操作', '名称来自界面文案；同一页面中的独立动作分别阅读'),
+    operations.length ? el('div', {}, [...groups].slice(0, limit('overview-groups', 8)).map(([fileId, members]) => el('section', { class: 'business-group' }, el('h3', {}, `${projectName(members[0].projectId)} / ${fileName(fileId)}`), el('div', { class: 'cards overview-cards' }, members.slice(0, limit(`overview-${fileId}`, 4)).map(scenarioCard)), more(`overview-${fileId}`, members.length, 4, '个操作'))), more('overview-groups', groups.size, 8, '组来源')) : empty('当前筛选下没有用户操作', '这不代表工程没有业务。可调整工程筛选，或从接口入口阅读后端处理。'),
+    !operations.length && el('div', { class: 'inline-actions' }, button('查看所有工程的用户操作', () => { state.project = ''; state.entryKind = 'interaction'; ensureSelection(); render(); }), button('查看接口入口', () => { state.entryKind = 'route'; ensureSelection(); render(); })),
+    technical.length > 0 && el('section', {}, section('接口与后台实现入口', '保留独立入口及源码，不以入口数量代表业务数量'), el('div', { class: 'cards' }, technical.slice(0, limit('technical-entries', 8)).map(scenarioCard)), more('technical-entries', technical.length, 8, '个技术入口')),
+    el('details', { class: 'diagnostics', 'data-disclosure': 'overview-evidence' }, el('summary', {}, '展开对象读写与跨入口协作依据'), businessObjects(scenarios), resultHandoffs(scenarios), integrationView(scenarios)));
 }
 function businessObjects(scenarios) {
   const groups = new Map();
@@ -379,25 +399,27 @@ function businessDetails(step, scenario) {
     businessAvailability(step, scenario, { el, button, viewCode: (stepId, nodeId) => { state.step = stepId; state.view = 'code'; selectNode(nodeId); } }),
     businessOutcomes(step, { el, button, badge, itemView, limit, more, scopeLabel: id => index.nodes.get(id)?.label || '当前函数', viewCode: id => { state.view = 'code'; selectNode(id); }, processView: path => outcomeProcessEvidence(state.report, scenario, step, path, processUI()) }),
     sceneProcessDestinations(state.report, scenario, step, processUI()),
-    asyncFlowView(state.report, scenario, step, processUI()),
+    el('details', { class: 'diagnostics', 'data-disclosure': 'async-' + step.id }, el('summary', {}, '展开异步调用和客户端处理依据'), asyncFlowView(state.report, scenario, step, processUI())),
     businessContinuity(step, scenario, { el, button, limit, more, viewStep: id => selectStep(scenario.id, id, 'scenarios'), viewCode: (stepId, nodeId) => { state.step = stepId; state.view = 'code'; selectNode(nodeId); } }),
-    resultHandoffs([scenario], step.id),
+    el('details', { class: 'diagnostics', 'data-disclosure': 'objects-' + step.id }, el('summary', {}, '展开对象过程和跨步骤字段依据'), resultHandoffs([scenario], step.id)),
     groups.filter(([, rows]) => rows.length).map(([heading, rows]) => el('section', { class: 'business-section' }, el('h3', {}, heading), rows.slice(0, limit(`business-${step.id}-${heading}`, 6)).map(itemView), more(`business-${step.id}-${heading}`, rows.length, 6, '项业务依据'))),
     items.some(item => item.kind === 'rule') && el('details', { class: 'diagnostics', 'data-disclosure': `rules-${step.id}` }, el('summary', {}, '展开其他入口条件判断'), items.filter(item => item.kind === 'rule').map(itemView)),
     !items.length && el('p', { class: 'section-note' }, '此步骤尚未提取到可解释的业务作用，可查看现有代码依据。'));
 }
 function scenarioView() {
   const scenario = currentScenario();
-  if (!scenario) return el('div', {}, title('业务场景', '从左侧选择静态分析发现的业务入口。'), empty('暂无可阅读场景', '技术总览仍可用于查看文件、事实与关系。'));
-  return el('div', {}, el('div', { class: 'breadcrumb' }, `${projectName(scenario.projectId)} / ${fileName(scenario.fileId)}`), title(scenario.title, '从页面操作读到结果。选择、保存与取消各有独立触发，编号用于阅读；具体条件可进入代码视图核对。'),
+  if (!scenario) return el('div', {}, title('业务场景', '从左侧选择静态分析发现的业务入口。'), empty('当前筛选下没有可阅读的操作', '当前详情已清空；可以切换工程或入口类型继续核对。'));
+  const origin = scenario.pageFileId ? `页面 ${fileName(scenario.pageFileId)} · 操作实现 ${fileName(scenario.entryFileId || scenario.fileId)}` : fileName(scenario.fileId);
+  return el('div', {}, el('div', { class: 'breadcrumb' }, `${projectName(scenario.projectId)} / ${origin}`), title(scenario.title, isUserOperation(scenario) ? '从用户操作读到输入、规则与结果。每项说明可以定位到本次操作的源码。' : '这是独立技术入口。保留已分析的处理与结果，业务归属尚需核对。'),
     el('div', { class: 'inline-actions' }, badge(`${mainSteps(scenario).length} 个步骤`, 'green'), button('查看同一场景代码 →', () => { state.view = 'code'; render(); }, 'button text'), button('复制场景链接', () => copyLocation({ view: 'scenarios', scenarioId: scenario.id })), currentStep() && button('复制此步骤链接', () => copyLocation({ view: 'scenarios', scenarioId: scenario.id, stepId: state.step }))),
     scenario.continuityCoverage && el('p', { class: scenario.continuityCoverage.truncated ? 'notice-box' : 'section-note' }, `操作组合已检查 ${scenario.continuityCoverage.checked} 组；最多 ${scenario.continuityCoverage.budget.priorEvents} 次前置选择、${scenario.continuityCoverage.budget.sequences} 组组合。${scenario.continuityCoverage.truncated ? '已达到组合上限，其余组合未展开。' : '未覆盖任意长度的完整用户过程。'}`),
-    sceneProcessOverview(state.report, scenario, state.step, processUI()),
+    operationOutlineView(scenario, currentStep(), { el, button, limit, more, viewCode: (stepId, nodeId) => { selectStep(scenario.id, stepId, 'code'); selectNode(nodeId); } }),
+    el('details', { class: 'diagnostics', 'data-disclosure': 'scene-process-' + scenario.id }, el('summary', {}, '展开各操作结果与后续交接'), sceneProcessOverview(state.report, scenario, state.step, processUI())),
     section('操作与业务过程', '选择步骤，直接阅读规则、变化与结果'),
     el('div', { class: 'steps' }, mainSteps(scenario).slice(0, limit('steps', 40)).map((base, position) => {
       const selected = state.step === base.id || currentStep()?.alternativeOf === base.id;
       const step = selected ? currentStep() : base;
-      return el('article', { class: `step ${selected ? 'selected' : ''}` }, el('span', { class: 'step-number' }, position + 1), button([el('div', { class: 'step-title' }, base.label), el('p', { class: 'step-description' }, step.description), el('div', { class: 'step-tags' }, badge(step.trigger || '静态步骤'), step.continuity && badge('沿前一步继续', 'green'), step.truncated && badge('部分展开', 'warning'))], () => selectStep(scenario.id, selected ? step.id : base.id), 'step-button', { 'aria-expanded': selected }), selected && el('div', { class: 'step-content' }, operationContext(step, scenario), businessDetails(step, scenario), (step.notes || []).map(note => el('p', { class: 'section-note' }, note)), button('展开这一步的代码实现 →', () => { state.view = 'code'; render(); }, 'button primary'), step.after?.length > 0 && el('p', { class: 'section-note' }, `进入条件：已完成「${step.after.map(id => scenario.steps.find(s => s.id === id)?.label || id).join('、')}」；后续动作由对应触发发起。`)));
+      return el('article', { class: `step ${selected ? 'selected' : ''}` }, el('span', { class: 'step-number' }, position + 1), button([el('div', { class: 'step-title' }, base.label), el('p', { class: 'step-description' }, step.description), el('div', { class: 'step-tags' }, badge(step.trigger || '静态步骤'), step.continuity && badge('沿前一步继续', 'green'), step.truncated && badge('部分展开', 'warning'))], () => selectStep(scenario.id, selected ? step.id : base.id), 'step-button', { 'aria-expanded': selected }), selected && el('div', { class: 'step-content' }, operationContext(step, scenario), componentEventHandoffsView(state.report, scenario, step, { el, button, badge, limit, more, viewCode: (stepId, nodeId) => { selectStep(scenario.id, stepId, 'code'); selectNode(nodeId); } }), el('details', { class: 'diagnostics', 'data-disclosure': 'full-step-' + step.id }, el('summary', {}, '展开完整分支、字段流转与代码事实'), businessDetails(step, scenario)), (step.notes || []).map(note => el('p', { class: 'section-note' }, note)), button('展开这一步的代码实现 →', () => { state.view = 'code'; render(); }, 'button primary'), step.after?.length > 0 && el('p', { class: 'section-note' }, `进入条件：已完成「${step.after.map(id => scenario.steps.find(s => s.id === id)?.label || id).join('、')}」；后续动作由对应触发发起。`)));
     })), more('steps', mainSteps(scenario).length, 40, '个步骤'), section('当前步骤之后', '区分接口请求、等待触发和状态条件衔接'), integrationView([scenario], state.step));
 }
 function nodeLinks(nodeIds, key, count = 20) {
